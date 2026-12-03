@@ -101,6 +101,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 if *limit_reached {
                     spans.push(Span::styled(" · file limit reached", Style::default().fg(Color::Yellow)));
                 }
+                if app.narrowed {
+                    spans.push(Span::styled(" · within previous results", Style::default().fg(DIM)));
+                }
                 Line::from(spans)
             }
             Status::Error(e) => Line::from(Span::styled(format!(" {e}"), Style::default().fg(Color::Red))),

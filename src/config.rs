@@ -40,6 +40,16 @@ pub enum Scope {
     File,
 }
 
+/// Binary formats skipped by default: images, archives, executables, ML models, media,
+/// office documents and fonts.
+pub const DEFAULT_SKIP_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "ico", "webp", "psd", "dat", "bin", "raw", "rawseq",
+    "dcm", "exe", "dll", "pdb", "lib", "obj", "o", "a", "so", "dylib", "sys", "msi", "cab", "zip", "7z",
+    "rar", "gz", "tgz", "bz2", "xz", "nupkg", "snupkg", "jar", "pb", "h5", "onnx", "pt", "ckpt",
+    "tflite", "mp3", "mp4", "wav", "avi", "mov", "mkv", "pdf", "doc", "docx", "xls", "xlsx", "ppt",
+    "pptx", "ttf", "otf", "woff", "woff2", "db", "sqlite", "mdf", "ldf",
+];
+
 /// Settings remembered per folder (keyed by git root).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -65,6 +75,9 @@ pub struct Config {
     pub wrap: bool,
     pub quit_after_open: bool,
     pub max_file_size_mb: u64,
+    /// Extensions never opened when no file type is selected (binary formats: opening
+    /// them is the main cost of a search, and they never contain readable matches).
+    pub skip_extensions: Vec<String>,
     pub max_files: usize,
     pub min_query_len: usize,
     /// Columns Alt+←/→ moves the list/preview split.
@@ -92,6 +105,7 @@ impl Default for Config {
             wrap: false,
             quit_after_open: false,
             max_file_size_mb: 10,
+            skip_extensions: DEFAULT_SKIP_EXTENSIONS.iter().map(|s| s.to_string()).collect(),
             max_files: 10_000,
             min_query_len: 2,
             resize_step: 2,

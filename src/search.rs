@@ -4,7 +4,8 @@ use crate::config::{Case, Mode, Scope};
 use crate::expr::Filter;
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::Lossy};
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, sinks::Lossy};
+use ignore::overrides::{Override, OverrideBuilder};
 use ignore::types::{Types, TypesBuilder};
 use ignore::{WalkBuilder, WalkState};
 use std::collections::{BTreeMap, HashMap};
@@ -67,6 +68,8 @@ pub struct Params {
     pub no_ignore: bool,
     pub max_filesize: u64,
     pub max_files: usize,
+    /// Skip-list overrides (only when no file type is selected).
+    pub skip: Option<Override>,
 }
 
 pub fn build_matcher(query: &str, mode: Mode, case: Case) -> Result<RegexMatcher, String> {
@@ -121,6 +124,180 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Ignore rules for the skip list: `!*.png` etc., matched case-insensitively.
+/// Applied only while walking, before any file is opened.
+pub fn build_skip(root: &Path, extensions: &[String]) -> Result<Option<Override>, String> {
+    if extensions.is_empty() {
+        return Ok(None);
+    }
+    let mut b = OverrideBuilder::new(root);
+    b.case_insensitive(true).map_err(|e| one_line(&e.to_string()))?;
+    for ext in extensions {
+        let ext = ext.trim().trim_start_matches("*.").trim_start_matches('.');
+        if !ext.is_empty() {
+            b.add(&format!("!*.{ext}")).map_err(|e| format!("skip extension {ext}: {}", one_line(&e.to_string())))?;
+        }
+    }
+    b.build().map(Some).map_err(|e| one_line(&e.to_string()))
+}
+
+/// What every worker thread of one search shares.
+#[derive(Clone)]
+struct Shared {
+    matcher: RegexMatcher,
+    filter: Option<Arc<Filter>>,
+    tx: Sender<Msg>,
+    cancel: Arc<AtomicBool>,
+    found: Arc<AtomicUsize>,
+    limit: Arc<AtomicBool>,
+    root: PathBuf,
+    max_files: usize,
+    generation: u64,
+}
+
+impl Shared {
+    fn new(params: &Params, matcher: RegexMatcher, filter: Option<Arc<Filter>>, generation: u64, tx: Sender<Msg>, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            matcher,
+            filter,
+            tx,
+            cancel,
+            found: Arc::new(AtomicUsize::new(0)),
+            limit: Arc::new(AtomicBool::new(false)),
+            root: params.root.clone(),
+            max_files: params.max_files,
+            generation,
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || self.limit.load(Ordering::Relaxed)
+    }
+
+    fn finish(&self, start: Instant) {
+        if !self.cancel.load(Ordering::Relaxed) {
+            let _ = self.tx.send(Msg::Done {
+                generation: self.generation,
+                elapsed: start.elapsed(),
+                limit_reached: self.limit.load(Ordering::Relaxed),
+            });
+        }
+    }
+}
+
+/// Per-thread search state: one searcher and one repository cache per thread, no locks.
+struct Worker {
+    s: Shared,
+    searcher: Searcher,
+    fallback: Arc<Path>,
+    repos: HashMap<PathBuf, Arc<Path>>,
+}
+
+impl Worker {
+    fn new(s: &Shared) -> Self {
+        Self {
+            fallback: Arc::from(s.root.as_path()),
+            s: s.clone(),
+            searcher: SearcherBuilder::new()
+                .binary_detection(BinaryDetection::quit(b'\x00'))
+                .line_number(true)
+                .build(),
+            repos: HashMap::new(),
+        }
+    }
+
+    /// Searches one file and sends its result. Returns false when the search must stop.
+    fn file(&mut self, path: &Path) -> bool {
+        let s = &self.s;
+        let cancel = &s.cancel;
+        let matcher = &s.matcher;
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        match s.filter.as_deref() {
+            None => {
+                let _ = self.searcher.search_path(
+                    matcher,
+                    path,
+                    Lossy(|lnum, line| {
+                        matches.extend(occurrences(matcher, lnum, line));
+                        if matches.len() > MAX_PER_FILE {
+                            matches.truncate(MAX_PER_FILE);
+                            truncated = true;
+                            return Ok(false);
+                        }
+                        Ok(!cancel.load(Ordering::Relaxed))
+                    }),
+                );
+            }
+            // AND / NOT on the same line: lines with a positive term, then the expression.
+            Some(f) if f.scope == Scope::Line => {
+                let _ = self.searcher.search_path(
+                    matcher,
+                    path,
+                    Lossy(|lnum, line| {
+                        if f.satisfied(f.mask(line.as_bytes())) != 0 {
+                            matches.extend(occurrences(matcher, lnum, line));
+                        }
+                        if matches.len() > MAX_PER_FILE {
+                            matches.truncate(MAX_PER_FILE);
+                            truncated = true;
+                            return Ok(false);
+                        }
+                        Ok(!cancel.load(Ordering::Relaxed))
+                    }),
+                );
+            }
+            // AND / NOT across the file: read it all, then keep the lines of the
+            // groups the file as a whole satisfies.
+            Some(f) => {
+                let mut seen = 0u64;
+                let mut lines: Vec<(u64, Vec<Occurrence>)> = Vec::new();
+                let mut kept = 0;
+                let _ = self.searcher.search_path(
+                    &f.scan,
+                    path,
+                    Lossy(|lnum, line| {
+                        let mask = f.mask(line.as_bytes());
+                        seen |= mask;
+                        if f.hopeless(seen) {
+                            return Ok(false);
+                        }
+                        if mask & f.positive != 0 {
+                            if kept < MAX_PER_FILE {
+                                let occ = occurrences(matcher, lnum, line);
+                                kept += occ.len();
+                                lines.push((mask, occ));
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                        Ok(!cancel.load(Ordering::Relaxed))
+                    }),
+                );
+                let keep = f.satisfied(seen);
+                if keep != 0 {
+                    matches = lines.into_iter().filter(|(m, _)| m & keep != 0).flat_map(|(_, o)| o).collect();
+                    matches.truncate(MAX_PER_FILE);
+                } else {
+                    truncated = false;
+                }
+            }
+        }
+        if matches.is_empty() || cancel.load(Ordering::Relaxed) {
+            return !cancel.load(Ordering::Relaxed);
+        }
+        if s.found.fetch_add(1, Ordering::Relaxed) >= s.max_files {
+            s.limit.store(true, Ordering::Relaxed);
+            return false;
+        }
+        let rel = path.strip_prefix(&s.root).unwrap_or(path).to_path_buf();
+        let dir = path.parent().unwrap_or(&s.root);
+        let repo = repo_of(dir, &mut self.repos, &self.fallback);
+        let file = FileResult { rel, repo, matches, truncated };
+        self.s.tx.send(Msg::File { generation: self.s.generation, file }).is_ok()
+    }
+}
+
 /// Runs a search on a background thread. Results stream through `tx`; setting `cancel` stops it.
 pub fn spawn(
     params: Params,
@@ -137,134 +314,60 @@ pub fn spawn(
         wb.hidden(!params.hidden)
             .max_filesize(Some(params.max_filesize))
             .types(types);
+        if let Some(skip) = &params.skip {
+            wb.overrides(skip.clone());
+        }
         if params.no_ignore {
             wb.ignore(false).git_ignore(false).git_global(false).git_exclude(false).parents(false);
         }
-        let found = Arc::new(AtomicUsize::new(0));
-        let limit = Arc::new(AtomicBool::new(false));
+        let shared = Shared::new(&params, matcher, filter, generation, tx, cancel);
         wb.build_parallel().run(|| {
-            let matcher = matcher.clone();
-            let filter = filter.clone();
-            let tx = tx.clone();
-            let cancel = cancel.clone();
-            let found = found.clone();
-            let limit = limit.clone();
-            let root = params.root.clone();
-            let fallback: Arc<Path> = Arc::from(params.root.as_path());
-            let mut repos: HashMap<PathBuf, Arc<Path>> = HashMap::new();
-            let max_files = params.max_files;
-            let mut searcher = SearcherBuilder::new()
-                .binary_detection(BinaryDetection::quit(b'\x00'))
-                .line_number(true)
-                .build();
+            let mut worker = Worker::new(&shared);
             Box::new(move |entry| {
-                if cancel.load(Ordering::Relaxed) || limit.load(Ordering::Relaxed) {
+                if worker.s.stopped() {
                     return WalkState::Quit;
                 }
                 let Ok(entry) = entry else { return WalkState::Continue };
                 if !entry.file_type().is_some_and(|t| t.is_file()) {
                     return WalkState::Continue;
                 }
-                let mut matches = Vec::new();
-                let mut truncated = false;
-                match filter.as_deref() {
-                    None => {
-                        let _ = searcher.search_path(
-                            &matcher,
-                            entry.path(),
-                            Lossy(|lnum, line| {
-                                matches.extend(occurrences(&matcher, lnum, line));
-                                if matches.len() > MAX_PER_FILE {
-                                    matches.truncate(MAX_PER_FILE);
-                                    truncated = true;
-                                    return Ok(false);
-                                }
-                                Ok(!cancel.load(Ordering::Relaxed))
-                            }),
-                        );
-                    }
-                    // AND / NOT on the same line: lines with a positive term, then the expression.
-                    Some(f) if f.scope == Scope::Line => {
-                        let _ = searcher.search_path(
-                            &matcher,
-                            entry.path(),
-                            Lossy(|lnum, line| {
-                                if f.satisfied(f.mask(line.as_bytes())) != 0 {
-                                    matches.extend(occurrences(&matcher, lnum, line));
-                                }
-                                if matches.len() > MAX_PER_FILE {
-                                    matches.truncate(MAX_PER_FILE);
-                                    truncated = true;
-                                    return Ok(false);
-                                }
-                                Ok(!cancel.load(Ordering::Relaxed))
-                            }),
-                        );
-                    }
-                    // AND / NOT across the file: read it all, then keep the lines of the
-                    // groups the file as a whole satisfies.
-                    Some(f) => {
-                        let mut seen = 0u64;
-                        let mut lines: Vec<(u64, Vec<Occurrence>)> = Vec::new();
-                        let mut kept = 0;
-                        let _ = searcher.search_path(
-                            &f.scan,
-                            entry.path(),
-                            Lossy(|lnum, line| {
-                                let mask = f.mask(line.as_bytes());
-                                seen |= mask;
-                                if f.hopeless(seen) {
-                                    return Ok(false);
-                                }
-                                if mask & f.positive != 0 {
-                                    if kept < MAX_PER_FILE {
-                                        let occ = occurrences(&matcher, lnum, line);
-                                        kept += occ.len();
-                                        lines.push((mask, occ));
-                                    } else {
-                                        truncated = true;
-                                    }
-                                }
-                                Ok(!cancel.load(Ordering::Relaxed))
-                            }),
-                        );
-                        let keep = f.satisfied(seen);
-                        if keep != 0 {
-                            matches = lines.into_iter().filter(|(m, _)| m & keep != 0).flat_map(|(_, o)| o).collect();
-                            matches.truncate(MAX_PER_FILE);
-                        } else {
-                            truncated = false;
-                        }
-                    }
-                }
-                if matches.is_empty() || cancel.load(Ordering::Relaxed) {
-                    return WalkState::Continue;
-                }
-                if found.fetch_add(1, Ordering::Relaxed) >= max_files {
-                    limit.store(true, Ordering::Relaxed);
-                    return WalkState::Quit;
-                }
-                let rel = entry
-                    .path()
-                    .strip_prefix(&root)
-                    .unwrap_or(entry.path())
-                    .to_path_buf();
-                let dir = entry.path().parent().unwrap_or(&root);
-                let repo = repo_of(dir, &mut repos, &fallback);
-                let file = FileResult { rel, repo, matches, truncated };
-                if tx.send(Msg::File { generation, file }).is_err() {
-                    return WalkState::Quit;
-                }
-                WalkState::Continue
+                if worker.file(entry.path()) { WalkState::Continue } else { WalkState::Quit }
             })
         });
-        if !cancel.load(Ordering::Relaxed) {
-            let _ = tx.send(Msg::Done {
-                generation,
-                elapsed: start.elapsed(),
-                limit_reached: limit.load(Ordering::Relaxed),
-            });
-        }
+        shared.finish(start);
+    });
+}
+
+/// Like `spawn`, but searches only `files` (paths relative to the root) instead of walking.
+/// Used to narrow a search to the files an earlier, broader search matched.
+pub fn spawn_list(
+    params: Params,
+    matcher: RegexMatcher,
+    files: Arc<Vec<PathBuf>>,
+    generation: u64,
+    tx: Sender<Msg>,
+    cancel: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let shared = Shared::new(&params, matcher, None, generation, tx, cancel);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(files.len()).max(1);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let mut worker = Worker::new(&shared);
+                    while !worker.s.stopped() {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(rel) = files.get(i) else { break };
+                        if !worker.file(&shared.root.join(rel)) {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        shared.finish(start);
     });
 }
 
@@ -368,25 +471,19 @@ mod tests {
         run_in(root, q, mode, types, Scope::Line)
     }
 
-    fn run_in(root: &std::path::Path, q: &str, mode: Mode, types: &[String], scope: Scope) -> Vec<FileResult> {
-        let (matcher, filter) = crate::expr::compile(q, mode, Case::Smart, scope).unwrap();
-        let (tx, rx) = mpsc::channel();
-        let params = Params {
+    fn params(root: &std::path::Path, skip: &[&str]) -> Params {
+        let skip: Vec<String> = skip.iter().map(|s| s.to_string()).collect();
+        Params {
             root: root.to_path_buf(),
             hidden: false,
             no_ignore: false,
             max_filesize: 10 << 20,
             max_files: 100,
-        };
-        spawn(
-            params,
-            matcher,
-            filter.map(Arc::new),
-            build_types(types, &CustomTypes::new()).unwrap(),
-            1,
-            tx,
-            Arc::new(AtomicBool::new(false)),
-        );
+            skip: build_skip(root, &skip).unwrap(),
+        }
+    }
+
+    fn collect(rx: mpsc::Receiver<Msg>) -> Vec<FileResult> {
         let mut out = Vec::new();
         for msg in rx {
             match msg {
@@ -396,6 +493,54 @@ mod tests {
         }
         out.sort_by(|a, b| a.rel.cmp(&b.rel));
         out
+    }
+
+    fn run_in(root: &std::path::Path, q: &str, mode: Mode, types: &[String], scope: Scope) -> Vec<FileResult> {
+        let (matcher, filter) = crate::expr::compile(q, mode, Case::Smart, scope).unwrap();
+        let (tx, rx) = mpsc::channel();
+        spawn(
+            params(root, &[]),
+            matcher,
+            filter.map(Arc::new),
+            build_types(types, &CustomTypes::new()).unwrap(),
+            1,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        collect(rx)
+    }
+
+    #[test]
+    fn skipped_extensions_are_never_searched() {
+        let dir = temp_dir("skip");
+        std::fs::write(dir.join("a.txt"), "foo").unwrap();
+        std::fs::write(dir.join("b.dat"), "foo").unwrap();
+        std::fs::write(dir.join("C.PNG"), "foo").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (matcher, _) = crate::expr::compile("foo", Mode::Literal, Case::Smart, Scope::Line).unwrap();
+        let types = build_types(&[], &CustomTypes::new()).unwrap();
+        spawn(params(&dir, &["dat", ".png"]), matcher, None, types, 1, tx, Arc::new(AtomicBool::new(false)));
+        let names: Vec<_> = collect(rx).into_iter().map(|f| f.rel).collect();
+        assert_eq!(names, vec![PathBuf::from("a.txt")], "case-insensitive, with or without the dot");
+        assert!(build_skip(&dir, &[]).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn list_search_only_reads_the_given_files() {
+        let dir = temp_dir("list");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(name), "foobar").unwrap();
+        }
+        let (tx, rx) = mpsc::channel();
+        let (matcher, _) = crate::expr::compile("foob", Mode::Literal, Case::Smart, Scope::Line).unwrap();
+        let files = Arc::new(vec![PathBuf::from("a.txt"), PathBuf::from("c.txt")]);
+        spawn_list(params(&dir, &[]), matcher, files, 1, tx, Arc::new(AtomicBool::new(false)));
+        let res = collect(rx);
+        let names: Vec<_> = res.iter().map(|f| f.rel.clone()).collect();
+        assert_eq!(names, vec![PathBuf::from("a.txt"), PathBuf::from("c.txt")]);
+        assert_eq!(res[0].matches[0].col, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -526,7 +671,7 @@ x.Dispose();
         let names = |types: &[&str], custom: &CustomTypes| {
             let types: Vec<String> = types.iter().map(|s| s.to_string()).collect();
             let (tx, rx) = mpsc::channel();
-            let params = Params { root: dir.clone(), hidden: false, no_ignore: false, max_filesize: 1 << 20, max_files: 100 };
+            let params = params(&dir, &[]);
             let m = build_matcher("Grid", Mode::Literal, Case::Smart).unwrap();
             spawn(params, m, None, build_types(&types, custom).unwrap(), 1, tx, Arc::new(AtomicBool::new(false)));
             let mut v: Vec<String> = rx

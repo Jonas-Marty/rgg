@@ -9,7 +9,9 @@ mod ui;
 
 use app::App;
 use config::{Config, clean_canonical, git_root};
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event, KeyEventKind,
+};
 use ratatui::crossterm::execute;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -92,10 +94,10 @@ fn main() {
     app.use_history(history::default_path());
 
     let mut terminal = ratatui::init();
-    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableFocusChange);
     let result = run(&mut terminal, &mut app);
     app.record_history();
-    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableFocusChange);
     ratatui::restore();
     if let Err(e) = result {
         eprintln!("rgg: {e}");
@@ -119,6 +121,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Resul
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
                     Event::Mouse(m) => app.on_mouse(m),
+                    Event::FocusGained => app.on_focus_gained(),
                     _ => {}
                 }
                 if app.quit || !event::poll(Duration::ZERO)? {

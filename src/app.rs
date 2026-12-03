@@ -15,6 +15,37 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
+/// A finished search is used for narrowing for at most this long (files may change on disk).
+const NARROW_MAX_AGE: Duration = Duration::from_secs(300);
+
+/// Everything besides the query that decides which files a literal search can match.
+#[derive(Debug, Clone, PartialEq)]
+struct NarrowKey {
+    case: Case,
+    types: Vec<String>,
+    hidden: bool,
+    no_ignore: bool,
+    max_size: u64,
+    skip: Vec<String>,
+}
+
+/// A finished literal search that hit no limit. Any longer query containing its text can
+/// only match inside `files`, so the next search reads just those instead of walking the tree.
+struct Completed {
+    key: NarrowKey,
+    query: String,
+    files: Arc<Vec<PathBuf>>,
+    at: Instant,
+}
+
+/// Whether a literal search for `query` ignores case.
+fn ignores_case(case: Case, query: &str) -> bool {
+    match case {
+        Case::Insensitive => true,
+        Case::Sensitive => false,
+        Case::Smart => !query.chars().any(char::is_uppercase),
+    }
+}
 /// Default share of the left pane, in per mille of the width.
 const SPLIT_DEFAULT: u16 = 400;
 /// Narrowest a pane gets while the terminal is wide enough for both.
@@ -62,15 +93,16 @@ pub mod item {
     pub const WRAP: usize = 7;
     pub const AFTER_OPEN: usize = 8;
     pub const MAX_SIZE: usize = 9;
-    pub const MAX_FILES: usize = 10;
-    pub const MIN_QUERY: usize = 11;
-    pub const RESIZE_STEP: usize = 12;
-    pub const HISTORY_SIZE: usize = 13;
-    pub const THEME: usize = 14;
-    pub const EDITOR: usize = 15;
-    pub const RESET: usize = 16;
-    pub const CLEAR_HISTORY: usize = 17;
-    pub const CONFIG: usize = 18;
+    pub const SKIP_EXT: usize = 10;
+    pub const MAX_FILES: usize = 11;
+    pub const MIN_QUERY: usize = 12;
+    pub const RESIZE_STEP: usize = 13;
+    pub const HISTORY_SIZE: usize = 14;
+    pub const THEME: usize = 15;
+    pub const EDITOR: usize = 16;
+    pub const RESET: usize = 17;
+    pub const CLEAR_HISTORY: usize = 18;
+    pub const CONFIG: usize = 19;
 }
 
 pub const SETTINGS: &[&str] = &[
@@ -84,6 +116,7 @@ pub const SETTINGS: &[&str] = &[
     "Wrap preview",
     "After opening",
     "Max file size (MB)",
+    "Skip extensions (all types)",
     "Max files",
     "Min query length",
     "Resize step (columns)",
@@ -100,6 +133,7 @@ pub const FOLDER_SETTINGS: &[usize] = &[item::MODE, item::HIDDEN, item::IGNORED]
 pub const VALUE_SETTINGS: &[usize] =
     &[
     item::MAX_SIZE,
+    item::SKIP_EXT,
     item::MAX_FILES,
     item::MIN_QUERY,
     item::RESIZE_STEP,
@@ -180,6 +214,12 @@ pub struct App {
     pub matcher: Option<RegexMatcher>,
     /// The shown results come from a query with AND / OR / NOT.
     pub expression: bool,
+    /// Last narrowing-capable search that finished (see `Completed`).
+    completed: Option<Completed>,
+    /// Key and query of the running search if it can become `completed` when it finishes.
+    running_narrowable: Option<(NarrowKey, String)>,
+    /// The running/shown search read only the files of the previous one.
+    pub narrowed: bool,
 
     pub preview: Option<Preview>,
     /// First source line shown in the preview.
@@ -264,6 +304,9 @@ impl App {
             pending_since: None,
             matcher: None,
             expression: false,
+            completed: None,
+            running_narrowable: None,
+            narrowed: false,
             preview: None,
             preview_top: 0,
             preview_sub: 0,
@@ -437,6 +480,14 @@ impl App {
                 }
                 Msg::Done { generation, elapsed, limit_reached } if generation == self.generation => {
                     self.status = Status::Done { elapsed, limit_reached };
+                    // Only a complete result set can bound later searches.
+                    match self.running_narrowable.take() {
+                        Some((key, query)) if !limit_reached => {
+                            let files = self.files.iter().map(|f| f.rel.clone()).collect();
+                            self.completed = Some(Completed { key, query, files: Arc::new(files), at: Instant::now() });
+                        }
+                        _ => {}
+                    }
                     changed = true;
                 }
                 _ => {}
@@ -461,9 +512,16 @@ impl App {
             self.status = Status::Idle;
             return;
         }
+        // The skip list only applies to "all types": selected types already limit what is opened.
+        let skip = if self.folder.types.is_empty() {
+            search::build_skip(&self.search_root, &self.cfg.skip_extensions)
+        } else {
+            Ok(None)
+        };
         let built = crate::expr::compile(&self.query, self.folder.mode, self.cfg.case, self.cfg.scope)
-            .and_then(|m| search::build_types(&self.folder.types, &self.cfg.custom_types).map(|t| (m, t)));
-        let ((matcher, filter), types) = match built {
+            .and_then(|m| search::build_types(&self.folder.types, &self.cfg.custom_types).map(|t| (m, t)))
+            .and_then(|mt| skip.map(|s| (mt, s)));
+        let (((matcher, filter), types), skip) = match built {
             Ok(v) => v,
             Err(e) => {
                 // The running search belongs to an older query: stop it so it can neither
@@ -486,9 +544,57 @@ impl App {
             no_ignore: self.folder.no_ignore,
             max_filesize: self.cfg.max_file_size_mb.max(1) * 1024 * 1024,
             max_files: self.cfg.max_files.max(1),
+            skip,
         };
         self.expression = filter.is_some();
-        search::spawn(params, matcher, filter.map(Arc::new), types, self.generation, self.tx.clone(), self.cancel.clone());
+        let literal = self.folder.mode == Mode::Literal && filter.is_none();
+        let narrow_to = if literal { self.narrow_files() } else { None };
+        self.running_narrowable = literal.then(|| (self.narrow_key(), self.query.clone()));
+        self.narrowed = narrow_to.is_some();
+        match narrow_to {
+            Some(files) => search::spawn_list(params, matcher, files, self.generation, self.tx.clone(), self.cancel.clone()),
+            None => search::spawn(
+                params,
+                matcher,
+                filter.map(Arc::new),
+                types,
+                self.generation,
+                self.tx.clone(),
+                self.cancel.clone(),
+            ),
+        }
+    }
+
+    fn narrow_key(&self) -> NarrowKey {
+        NarrowKey {
+            case: self.cfg.case,
+            types: self.folder.types.clone(),
+            hidden: self.folder.hidden,
+            no_ignore: self.folder.no_ignore,
+            max_size: self.cfg.max_file_size_mb,
+            skip: if self.folder.types.is_empty() { self.cfg.skip_extensions.clone() } else { Vec::new() },
+        }
+    }
+
+    /// The files the current literal query can match in, if a finished search bounds it:
+    /// same settings, recent, and the new query contains the old one.
+    fn narrow_files(&self) -> Option<Arc<Vec<PathBuf>>> {
+        let c = self.completed.as_ref()?;
+        if c.key != self.narrow_key() || c.at.elapsed() > NARROW_MAX_AGE {
+            return None;
+        }
+        let contains = if ignores_case(self.cfg.case, &c.query) {
+            self.query.to_lowercase().contains(&c.query.to_lowercase())
+        } else {
+            self.query.contains(&c.query)
+        };
+        contains.then(|| c.files.clone())
+    }
+
+    /// Files may have changed while the terminal was in the background (e.g. edited in VS Code):
+    /// stop narrowing from results found before.
+    pub fn on_focus_gained(&mut self) {
+        self.completed = None;
     }
 
     fn cancel_running(&mut self) {
@@ -1101,6 +1207,7 @@ impl App {
             item::WRAP => on_off(self.cfg.wrap),
             item::AFTER_OPEN => if self.cfg.quit_after_open { "quit" } else { "stay open" }.into(),
             item::MAX_SIZE => self.cfg.max_file_size_mb.to_string(),
+            item::SKIP_EXT => self.cfg.skip_extensions.join(", "),
             item::MAX_FILES => self.cfg.max_files.to_string(),
             item::MIN_QUERY => self.cfg.min_query_len.to_string(),
             item::RESIZE_STEP => self.cfg.resize_step.to_string(),
@@ -1204,6 +1311,18 @@ impl App {
             (item::RESIZE_STEP, Ok(n)) if (1..=200).contains(&n) => self.cfg.resize_step = n as u16,
             (item::HISTORY_SIZE, Ok(n)) if n <= 10_000 => self.cfg.history_size = n as usize,
             (item::EDITOR, _) if !text.is_empty() => self.cfg.editor_command = text.to_string(),
+            (item::SKIP_EXT, _) => {
+                let exts: Vec<String> = text
+                    .split([',', ' ', ';'])
+                    .map(|e| e.trim().trim_start_matches("*.").trim_start_matches('.').to_lowercase())
+                    .filter(|e| !e.is_empty())
+                    .collect();
+                if let Err(e) = search::build_skip(&self.search_root, &exts) {
+                    self.message = Some(e);
+                    return;
+                }
+                self.cfg.skip_extensions = exts;
+            }
             _ => {
                 self.message = Some(format!("invalid value: {text}"));
                 return;
@@ -1249,6 +1368,7 @@ impl App {
             }
             KeyCode::Enter => match cursor {
                 item::MAX_SIZE
+                | item::SKIP_EXT
                 | item::MAX_FILES
                 | item::MIN_QUERY
                 | item::RESIZE_STEP
@@ -1426,6 +1546,112 @@ mod tests {
 
     fn file(rel: &str) -> FileResult {
         file_in(Path::new("/repo"), rel)
+    }
+
+    fn names(app: &App) -> Vec<String> {
+        app.files.iter().map(|f| f.rel.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn longer_literal_query_searches_only_previous_matches() {
+        let dir = temp_dir("narrow");
+        std::fs::write(dir.join("a.txt"), "OrderService\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "OrderSet\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "nothing\n").unwrap();
+        let mut app = app_in(&dir, no_store(), Config::default(), vec![], false);
+        search(&mut app, "order");
+        assert!(!app.narrowed);
+        assert_eq!(names(&app), ["a.txt", "b.txt"]);
+
+        // A file created after the first search: a narrowed search does not see it,
+        // which proves only the previous matches are read.
+        std::fs::write(dir.join("d.txt"), "OrderService\n").unwrap();
+        search(&mut app, "orderserv");
+        assert!(app.narrowed);
+        assert_eq!(names(&app), ["a.txt"]);
+
+        // Smart case: an uppercase letter makes it case-sensitive, still a subset.
+        search(&mut app, "OrderServi");
+        assert!(app.narrowed);
+        assert_eq!(names(&app), ["a.txt"]);
+
+        // Coming back to the terminal drops the cached results: a full search again.
+        app.on_focus_gained();
+        search(&mut app, "OrderServic");
+        assert!(!app.narrowed);
+        assert_eq!(names(&app), ["a.txt", "d.txt"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn narrowing_only_when_the_result_set_is_a_superset() {
+        let dir = temp_dir("narrow-no");
+        std::fs::write(dir.join("a.txt"), "foobar Foo\n").unwrap();
+        let mut app = app_in(&dir, no_store(), Config::default(), vec![], false);
+
+        search(&mut app, "foob");
+        search(&mut app, "foo");
+        assert!(!app.narrowed, "shorter query");
+
+        search(&mut app, "Foo");
+        search(&mut app, "Fob");
+        assert!(!app.narrowed, "does not contain the previous text");
+        search(&mut app, "Foo");
+        search(&mut app, "xFoo");
+        assert!(app.narrowed, "extension at the front still contains it");
+
+        search(&mut app, "foo");
+        app.folder.hidden = true;
+        search(&mut app, "foob");
+        assert!(!app.narrowed, "different settings");
+
+        app.folder.hidden = false;
+        app.folder.mode = Mode::Regex;
+        search(&mut app, "foo");
+        search(&mut app, "foob");
+        assert!(!app.narrowed, "regex mode");
+
+        app.folder.mode = Mode::Literal;
+        app.cfg.case = Case::Sensitive;
+        search(&mut app, "Foo");
+        search(&mut app, "fooFoo");
+        assert!(app.narrowed, "contains the previous text exactly");
+        search(&mut app, "foo");
+        search(&mut app, "Foob");
+        assert!(!app.narrowed, "case-sensitive: different case is not a subset");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn limited_search_is_not_used_for_narrowing() {
+        let dir = temp_dir("narrow-limit");
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("{i}.txt")), "foobar\n").unwrap();
+        }
+        let cfg = Config { max_files: 2, ..Default::default() };
+        let mut app = app_in(&dir, no_store(), cfg, vec![], false);
+        search(&mut app, "foo");
+        assert!(matches!(app.status, Status::Done { limit_reached: true, .. }));
+        search(&mut app, "foob");
+        assert!(!app.narrowed);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn skip_list_applies_only_to_all_types() {
+        let dir = temp_dir("skip-app");
+        std::fs::write(dir.join("a.txt"), "foo\n").unwrap();
+        std::fs::write(dir.join("b.dat"), "foo\n").unwrap();
+        let mut app = app_in(&dir, no_store(), Config::default(), vec![], false);
+        search(&mut app, "foo");
+        assert_eq!(names(&app), ["a.txt"], ".dat is on the default skip list");
+
+        // With a custom type covering .dat selected, the skip list does not interfere.
+        app.cfg.custom_types.insert("data".into(), vec!["*.dat".into()]);
+        app.folder.types = vec!["data".into()];
+        search(&mut app, "foo");
+        assert_eq!(names(&app), ["b.dat"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn file_in(repo: &Path, rel: &str) -> FileResult {
