@@ -1,6 +1,7 @@
 //! Rendering.
 
 use crate::app::{App, Areas, FOLDER_SETTINGS, Popup, RowRef, SETTINGS, Status, VALUE_SETTINGS};
+use crate::cache;
 use crate::config::{Case, ListMode, Mode};
 use crate::preview::{CURRENT_BG, compose, current_style, match_style, sanitize, wrap_line};
 use crate::search::MAX_PER_FILE;
@@ -8,7 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 const ACCENT: Color = Color::Rgb(130, 170, 255);
 const DIM: Color = Color::DarkGray;
@@ -104,6 +105,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 if app.narrowed {
                     spans.push(Span::styled(" · within previous results", Style::default().fg(DIM)));
                 }
+                if app.from_memory {
+                    spans.push(Span::styled(" · in memory", Style::default().fg(DIM)));
+                }
                 Line::from(spans)
             }
             Status::Error(e) => Line::from(Span::styled(format!(" {e}"), Style::default().fg(Color::Red))),
@@ -117,27 +121,42 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
+    if app.message.is_none() && !matches!(app.status, Status::Error(_)) {
+        let mb = |b: u64| b.div_ceil(1024 * 1024);
+        match app.cache_state() {
+            Some(cache::State::Loading { files, bytes }) => line1.spans.push(Span::styled(
+                format!(" · loading memory cache: {files} files, {} MB", mb(bytes)),
+                Style::default().fg(DIM),
+            )),
+            Some(cache::State::TooBig) => line1.spans.push(Span::styled(
+                format!(" · memory cache off: over {} MB", app.cfg.memory_cache_mb),
+                Style::default().fg(DIM),
+            )),
+            _ => {}
+        }
+    }
+
     let mark = if app.folder_saved { "●" } else { "" };
     let tag = |s: String, folder: bool| {
         Span::styled(format!("[{s}]{}", if folder { mark } else { "" }), Style::default().fg(ACCENT))
     };
     let mut tags = vec![Span::raw(" ")];
     tags.push(tag(if app.folder.mode == Mode::Regex { "regex" } else { "literal" }.into(), true));
-    // Right after the mode: it describes the query, and the line may be cut on narrow panes.
+    // Mode, case and expression describe the query: first, since the line may be cut on narrow panes.
+    tags.push(Span::raw(" "));
+    tags.push(match app.cfg.case {
+        // Shows which way smart case went for the current text; highlighted once it is exact.
+        Case::Smart if app.exact_case().is_some() => {
+            Span::styled("[smart: Aa]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        }
+        Case::Smart => tag("smart: aa".into(), false),
+        Case::Sensitive => tag("case-sensitive".into(), false),
+        Case::Insensitive => tag("ignore-case".into(), false),
+    });
     if app.expression {
         tags.push(Span::raw(" "));
         tags.push(tag(format!("AND per {}", app.scope_name()), false));
     }
-    tags.push(Span::raw(" "));
-    tags.push(tag(
-        match app.cfg.case {
-            Case::Smart => "smart-case",
-            Case::Sensitive => "case-sensitive",
-            Case::Insensitive => "ignore-case",
-        }
-        .into(),
-        false,
-    ));
     tags.push(Span::raw(" "));
     tags.push(tag(
         if app.folder.types.is_empty() { "all types".into() } else { app.folder.types.join(", ") },
@@ -178,6 +197,9 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     let h = inner.height as usize;
     let w = inner.width as usize;
     let count = app.row_count();
+    if count == 0 && h > 0 {
+        draw_no_match(f, app, inner);
+    }
     if count == 0 || h == 0 {
         return;
     }
@@ -371,6 +393,40 @@ fn draw_scrollbar(f: &mut Frame, area: Rect, total: usize, visible: std::ops::Ra
     }
 }
 
+/// Explains an empty result: whether case is the reason, and how to change it.
+fn draw_no_match(f: &mut Frame, app: &App, area: Rect) {
+    if !matches!(app.status, Status::Done { .. }) || app.message.is_some() {
+        return;
+    }
+    let dim = Style::default().fg(DIM);
+    let mut lines = vec![Line::from(Span::styled("No matches.", Style::default().add_modifier(Modifier::BOLD)))];
+    if let Some(why) = app.exact_case() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            match why {
+                Some(c) => format!("Smart case: \"{c}\" is upper case, so case must match exactly."),
+                None => "Case-sensitive: case must match exactly.".into(),
+            },
+            dim,
+        )));
+        match app.ignore_case_hits {
+            Some(0) => lines.push(Line::from(Span::styled("No matches ignoring case either.", dim))),
+            Some(n) => lines.push(Line::from(Span::styled(
+                format!("{n} {} ignoring case.", if n == 1 { "file matches" } else { "files match" }),
+                Style::default().fg(Color::Yellow),
+            ))),
+            None => {}
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("Alt+C", Style::default().fg(ACCENT)),
+            Span::styled(": switch case mode", dim),
+        ]));
+    }
+    let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), y: area.y + 1, height: area.height.saturating_sub(1) };
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+}
+
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let mut entries: Vec<(&str, u8)> = vec![("↑↓ select", 1)];
     if app.cfg.list_mode == ListMode::File {
@@ -379,6 +435,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     entries.extend([
         ("Enter open in VS Code", 1),
         ("^R regex", 2),
+        ("Alt+C case", 4),
         ("^T types", 2),
         ("^O settings", 2),
         ("F1 help", 1),
@@ -516,6 +573,7 @@ fn draw_help(f: &mut Frame) {
         ("Ctrl+↑ ↓ / Ctrl+PgUp PgDn", "scroll preview"),
         ("Enter", "open in editor at match"),
         ("Ctrl+R", "toggle literal / regex"),
+        ("Alt+C", "case: smart / ignore / sensitive"),
         ("Ctrl+T", "file type picker"),
         ("Ctrl+L", "toggle per-file / per-match list"),
         ("a AND b / a OR b / NOT c", "search expression"),
@@ -587,6 +645,54 @@ mod tests {
         let deep = deep.to_string_lossy();
         assert!(s.contains(&format!("  {deep}")), "paths are relative to the repository");
         assert!(!s.contains(&format!("▶ api{}", std::path::MAIN_SEPARATOR)), "no repo prefix in rows");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn explains_empty_results_caused_by_smart_case() {
+        let dir = crate::search::temp_dir("ui-case");
+        std::fs::write(dir.join("a.cs"), "var orderservice = 1;\n").unwrap();
+        let store = Store { path: None, writable: true };
+        let mut app = App::new(Config::default(), store, dir.clone(), dir.clone(), vec!["cs".into()], false);
+        app.ensure_cache();
+        let start = std::time::Instant::now();
+        while !app.cache_ready() {
+            assert!(start.elapsed().as_secs() < 10, "cache did not load");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let run = |app: &mut App| {
+            let start = std::time::Instant::now();
+            while (app.is_busy() || app.ignore_case_hits.is_none() && app.files.is_empty())
+                && start.elapsed().as_secs() < 5
+            {
+                app.tick();
+            }
+        };
+        app.query = "orderService".into();
+        app.cursor = app.query.len();
+        app.start_search();
+        run(&mut app);
+        let s = screen(&mut app);
+        println!("{s}");
+        assert!(s.contains("[smart: Aa]"));
+        assert!(s.contains("No matches."));
+        assert!(s.contains("\"S\" is upper case"));
+        assert!(s.contains("1 file matches ignoring case."));
+        assert!(s.contains("Alt+C"));
+
+        let alt_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT);
+        app.on_key(alt_c);
+        run(&mut app);
+        let s = screen(&mut app);
+        assert!(s.contains("[ignore-case]") && s.contains("a.cs"), "first step away from smart: ignore case");
+        app.on_key(alt_c);
+        run(&mut app);
+        assert!(screen(&mut app).contains("Case-sensitive: case must match exactly."));
+        app.on_key(alt_c);
+        app.query = "order".into();
+        app.cursor = app.query.len();
+        assert!(screen(&mut app).contains("[smart: aa]"));
+        drop(app);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

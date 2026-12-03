@@ -17,14 +17,16 @@ A small, fast TUI for finding text in files and jumping straight to VS Code. Sea
 - Bottom: a footer with shortcuts. Entries drop out by priority when the terminal is narrow. F1 shows full help.
 
 ## Search
-- Runs as you type, ~150 ms after the last keystroke, and cancels the previous run. Starts at 2 or more characters.
+- Runs as you type, ~150 ms after the last keystroke, and cancels the previous run. When the files are in the memory cache (below), there is no wait: each keystroke searches at once. Starts at 2 or more characters.
 - Modes: literal (default) and regex.
-- Case: smart (default), sensitive, or insensitive.
+- Case: smart (default), sensitive, or insensitive. Alt+C switches between them (saved globally). Smart case ignores case until the query has an upper-case letter, then matches exactly. The tag line shows which way it went for the current text: `[smart: aa]` while ignoring case, `[smart: Aa]` (highlighted) once exact.
+- No matches: the empty result list explains why when case may be the reason, e.g. `Smart case: "U" is upper case, so case must match exactly.`, and points to Alt+C. When the files are in the memory cache, rgg also counts the files a search ignoring case would find (a few ms) and adds `4 files match ignoring case.` or `No matches ignoring case either.`
 - Toggles: include hidden files and include ignored files (both off by default, like rg).
 - File types: ripgrep's built-in type list plus `xaml` (`*.xaml`, `*.axaml`), which ripgrep lacks. You can pick several, e.g. `cs`, `xaml`. Own types go in the config under `[custom_types]` (name → globs) and add to or replace built-in ones; an invalid glob shows as an error in the status line.
 - Limits (configurable): binary files skipped, files over 10 MB skipped, stop at 10,000 matching files ("file limit reached" shown).
 - Skip list (setting "Skip extensions", `skip_extensions` in the config): with "all types", files with known binary extensions (png, jpg, dat, exe, dll, pdb, zip, pdf, ML models, …) are left out while walking, so they are never opened. Opening files is the main cost of a search on Windows, where every open is also scanned by Defender. With file types selected the list is not used, since the types already decide what is opened. Measured on D:\Git (53k files, 10 GB): a warm full search takes about 1 s with the list. Without it, `rg` itself needs 11 s or more, and well over a minute when the disk cache is cold.
 - Narrowing while typing: in literal mode, when the new query contains the previous query's text and that search finished without hitting the file limit, only the files it matched are searched again. The settings must be unchanged and the previous search less than 5 minutes old. Comparison ignores case when the previous search did. The status line then says "within previous results". Measured: 16–100 ms per keystroke instead of about 1 s. When the terminal regains focus (e.g. after editing in VS Code), the cached result is dropped, because files may have changed. Regex mode and AND/OR/NOT expressions always search everything.
+- Memory cache (setting "Memory cache MB", `memory_cache_mb` in the config, default 512, 0 = off): with file types selected, rgg reads all files of those types into memory in the background at start (and again when the types, hidden / ignored toggles or max file size change). Once loaded, every search scans memory instead of opening files, and the status line says "in memory"; until then searches read from disk as usual, and the status line shows the loading progress. A file watcher keeps the copy current while rgg runs: changed files are re-read, new files and folders added, deleted or renamed ones dropped. Changes in folders a search never enters (ignored ones like `obj/`, `.git`) are not looked at. A changed `.gitignore`, a lost watcher event or more than 2,000 changes at once reload everything. If the files exceed the limit, the cache turns itself off ("memory cache off: over N MB") and searches read from disk. With "all types" there is no cache: those trees are often gigabytes. Measured on D:\Git with `cs`, `csharp`, `csproj` (19,101 files, 82 MB): loading 0.6 s warm, 6–20 ms per search instead of 0.4 s warm or about a minute cold, about 115 MB of memory.
 - Fixed limit: at most 5,000 matches kept per file. Files over it show `(5000+)` and the status line reports "N truncated".
 - A match is one occurrence: `foo foo` is two matches. Ctrl+N/P and Enter work per occurrence.
 - Expressions: `a AND b`, `a OR b`, `NOT c`, in literal and regex mode (see below).
@@ -72,6 +74,7 @@ A small, fast TUI for finding text in files and jumping straight to VS Code. Sea
 | Ctrl+↑ / Ctrl+↓ | scroll the preview |
 | Enter | open in VS Code at the current match |
 | Ctrl+R | toggle regex |
+| Alt+C | case: smart → ignore case → sensitive |
 | Ctrl+F | AND / NOT per line or per file |
 | Ctrl+T | file type picker |
 | Ctrl+O | settings |
@@ -126,6 +129,7 @@ list_mode = "file"          # file | match
 wrap = false
 quit_after_open = false
 max_file_size_mb = 10
+memory_cache_mb = 512       # files of the selected types kept in memory, 0 = off
 max_files = 10000
 min_query_len = 2
 resize_step = 2             # columns per Alt+←/→

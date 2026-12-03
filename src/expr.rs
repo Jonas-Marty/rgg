@@ -205,12 +205,28 @@ fn term_regex(term: &str, mode: Mode, case: Case) -> String {
 
 /// Upper-case letters, ignoring regex escapes like `\S` or `\W`.
 fn has_upper(term: &str, mode: Mode) -> bool {
+    first_upper(term, mode).is_some()
+}
+
+fn first_upper(term: &str, mode: Mode) -> Option<char> {
     let mut esc = false;
-    term.chars().any(|c| {
+    term.chars().find(|&c| {
         let upper = !esc && c.is_uppercase();
         esc = mode == Mode::Regex && !esc && c == '\\';
         upper
     })
+}
+
+/// The first upper-case letter that makes smart case match exactly, if any.
+/// Operators (`AND`, `OR`, `NOT`) and regex escapes don't count.
+pub fn smart_case_trigger(query: &str, mode: Mode) -> Option<char> {
+    match parse(query, mode) {
+        Ok(Some(groups)) => groups
+            .iter()
+            .flat_map(|g| g.terms.iter().chain(&g.negated))
+            .find_map(|t| first_upper(t, mode)),
+        _ => first_upper(query, mode),
+    }
 }
 
 fn escape(s: &str) -> String {
@@ -286,5 +302,14 @@ mod tests {
         let f = f.unwrap();
         assert_eq!(f.satisfied(f.mask(b"a.b (c)")), 0b11);
         assert_eq!(f.satisfied(f.mask(b"axb (c)")), 0);
+    }
+
+    #[test]
+    fn smart_case_trigger_ignores_operators_and_escapes() {
+        assert_eq!(smart_case_trigger(".instanceuid = dicomU", Mode::Literal), Some('U'));
+        assert_eq!(smart_case_trigger("foo AND bar", Mode::Literal), None);
+        assert_eq!(smart_case_trigger("foo AND NOT Bar", Mode::Literal), Some('B'));
+        assert_eq!(smart_case_trigger(r"\Sfoo\W", Mode::Regex), None);
+        assert_eq!(smart_case_trigger(r"\Sfoo\W", Mode::Literal), Some('S'));
     }
 }

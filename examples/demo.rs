@@ -13,6 +13,8 @@
 
 #[path = "../src/app.rs"]
 mod app;
+#[path = "../src/cache.rs"]
+mod cache;
 #[path = "../src/config.rs"]
 mod config;
 #[path = "../src/editor.rs"]

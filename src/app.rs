@@ -1,5 +1,6 @@
 //! Application state and input handling.
 
+use crate::cache::{self, Cache};
 use crate::config::{Case, Config, FolderSettings, ListMode, Mode, Scope, Store};
 use crate::history;
 use crate::preview::Preview;
@@ -94,15 +95,16 @@ pub mod item {
     pub const AFTER_OPEN: usize = 8;
     pub const MAX_SIZE: usize = 9;
     pub const SKIP_EXT: usize = 10;
-    pub const MAX_FILES: usize = 11;
-    pub const MIN_QUERY: usize = 12;
-    pub const RESIZE_STEP: usize = 13;
-    pub const HISTORY_SIZE: usize = 14;
-    pub const THEME: usize = 15;
-    pub const EDITOR: usize = 16;
-    pub const RESET: usize = 17;
-    pub const CLEAR_HISTORY: usize = 18;
-    pub const CONFIG: usize = 19;
+    pub const MEMORY: usize = 11;
+    pub const MAX_FILES: usize = 12;
+    pub const MIN_QUERY: usize = 13;
+    pub const RESIZE_STEP: usize = 14;
+    pub const HISTORY_SIZE: usize = 15;
+    pub const THEME: usize = 16;
+    pub const EDITOR: usize = 17;
+    pub const RESET: usize = 18;
+    pub const CLEAR_HISTORY: usize = 19;
+    pub const CONFIG: usize = 20;
 }
 
 pub const SETTINGS: &[&str] = &[
@@ -117,6 +119,7 @@ pub const SETTINGS: &[&str] = &[
     "After opening",
     "Max file size (MB)",
     "Skip extensions (all types)",
+    "Memory cache MB (types, 0 = off)",
     "Max files",
     "Min query length",
     "Resize step (columns)",
@@ -134,6 +137,7 @@ pub const VALUE_SETTINGS: &[usize] =
     &[
     item::MAX_SIZE,
     item::SKIP_EXT,
+    item::MEMORY,
     item::MAX_FILES,
     item::MIN_QUERY,
     item::RESIZE_STEP,
@@ -220,6 +224,14 @@ pub struct App {
     running_narrowable: Option<(NarrowKey, String)>,
     /// The running/shown search read only the files of the previous one.
     pub narrowed: bool,
+    /// Files of the selected types held in memory (see `cache.rs`).
+    cache: Option<Cache>,
+    /// The running/shown search read from the memory cache.
+    pub from_memory: bool,
+    /// Files the shown (empty, exact-case) result would have ignoring case; counted from memory.
+    pub ignore_case_hits: Option<usize>,
+    /// Counting search for `ignore_case_hits`: generation it belongs to, results, files so far.
+    probe: Option<(u64, Receiver<Msg>, usize)>,
 
     pub preview: Option<Preview>,
     /// First source line shown in the preview.
@@ -307,6 +319,10 @@ impl App {
             completed: None,
             running_narrowable: None,
             narrowed: false,
+            cache: None,
+            from_memory: false,
+            ignore_case_hits: None,
+            probe: None,
             preview: None,
             preview_top: 0,
             preview_sub: 0,
@@ -468,7 +484,10 @@ impl App {
     /// Runs the debounce timer and drains search results. Returns true if something changed.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
-        if self.pending_since.is_some_and(|t| t.elapsed() >= DEBOUNCE) {
+        // From memory a search takes a few ms: start it right after the queued keys are
+        // handled. From disk, wait until typing pauses.
+        let debounce = if self.cache_ready() { Duration::ZERO } else { DEBOUNCE };
+        if self.pending_since.is_some_and(|t| t.elapsed() >= debounce) {
             self.start_search();
             changed = true;
         }
@@ -480,6 +499,7 @@ impl App {
                 }
                 Msg::Done { generation, elapsed, limit_reached } if generation == self.generation => {
                     self.status = Status::Done { elapsed, limit_reached };
+                    self.start_probe();
                     // Only a complete result set can bound later searches.
                     match self.running_narrowable.take() {
                         Some((key, query)) if !limit_reached => {
@@ -493,7 +513,76 @@ impl App {
                 _ => {}
             }
         }
-        changed
+        changed | self.tick_probe()
+    }
+
+    /// Drains the ignore-case counting search.
+    fn tick_probe(&mut self) -> bool {
+        let Some((generation, rx, count)) = &mut self.probe else { return false };
+        if *generation != self.generation {
+            self.probe = None;
+            return false;
+        }
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                Msg::File { .. } => *count += 1,
+                Msg::Done { .. } => {
+                    self.ignore_case_hits = Some(*count);
+                    self.probe = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the current query is matched with exact case, and why: `Some(Some(c))` when
+    /// smart case saw the upper-case letter `c`, `Some(None)` in case-sensitive mode.
+    pub fn exact_case(&self) -> Option<Option<char>> {
+        match self.cfg.case {
+            Case::Sensitive => Some(None),
+            Case::Insensitive => None,
+            Case::Smart => crate::expr::smart_case_trigger(&self.query, self.folder.mode).map(Some),
+        }
+    }
+
+    /// After an exact-case search from memory found nothing, counts the files it would
+    /// find ignoring case (a few ms), so the hint can say whether case is the reason.
+    fn start_probe(&mut self) {
+        if !self.files.is_empty() || !self.from_memory || self.exact_case().is_none() {
+            return;
+        }
+        let Some(files) = self.cache.as_ref().and_then(|c| c.snapshot()) else { return };
+        let Ok((matcher, filter)) = crate::expr::compile(&self.query, self.folder.mode, Case::Insensitive, self.cfg.scope) else {
+            return;
+        };
+        let (tx, rx) = channel();
+        search::spawn_memory(self.params(None), matcher, filter.map(Arc::new), files, self.generation, tx, self.cancel.clone());
+        self.probe = Some((self.generation, rx, 0));
+    }
+
+    /// Alt+C: smart → ignore case → case-sensitive. Leaving smart case usually means
+    /// "find it regardless of case", so that comes first. Saved like the other global toggles.
+    fn cycle_case(&mut self) {
+        self.cfg.case = match self.cfg.case {
+            Case::Smart => Case::Insensitive,
+            Case::Insensitive => Case::Sensitive,
+            Case::Sensitive => Case::Smart,
+        };
+        self.cfg_dirty = true;
+        self.save_config();
+        self.start_search();
+    }
+
+    fn params(&self, skip: Option<ignore::overrides::Override>) -> search::Params {
+        search::Params {
+            root: self.search_root.clone(),
+            hidden: self.folder.hidden,
+            no_ignore: self.folder.no_ignore,
+            max_filesize: self.cfg.max_file_size_mb.max(1) * 1024 * 1024,
+            max_files: self.cfg.max_files.max(1),
+            skip,
+        }
     }
 
     fn query_changed(&mut self) {
@@ -505,6 +594,7 @@ impl App {
 
     pub fn start_search(&mut self) {
         self.pending_since = None;
+        self.ensure_cache();
         if self.query.chars().count() < self.cfg.min_query_len.max(1) {
             self.cancel_running();
             self.clear_results();
@@ -532,21 +622,25 @@ impl App {
             }
         };
         self.cancel_running();
+        self.ignore_case_hits = None;
         if self.sticky.is_none() {
             self.sticky = self.selected_key();
         }
         self.clear_results();
         self.matcher = Some(matcher.clone());
         self.status = Status::Searching;
-        let params = search::Params {
-            root: self.search_root.clone(),
-            hidden: self.folder.hidden,
-            no_ignore: self.folder.no_ignore,
-            max_filesize: self.cfg.max_file_size_mb.max(1) * 1024 * 1024,
-            max_files: self.cfg.max_files.max(1),
-            skip,
-        };
+        let params = self.params(skip);
         self.expression = filter.is_some();
+        let filter = filter.map(Arc::new);
+        if let Some(files) = self.cache.as_ref().and_then(|c| c.snapshot()) {
+            // Everything is in memory: faster than narrowing, and always current.
+            self.from_memory = true;
+            self.narrowed = false;
+            self.running_narrowable = None;
+            search::spawn_memory(params, matcher, filter, files, self.generation, self.tx.clone(), self.cancel.clone());
+            return;
+        }
+        self.from_memory = false;
         let literal = self.folder.mode == Mode::Literal && filter.is_none();
         let narrow_to = if literal { self.narrow_files() } else { None };
         self.running_narrowable = literal.then(|| (self.narrow_key(), self.query.clone()));
@@ -556,13 +650,55 @@ impl App {
             None => search::spawn(
                 params,
                 matcher,
-                filter.map(Arc::new),
+                filter,
                 types,
                 self.generation,
                 self.tx.clone(),
                 self.cancel.clone(),
             ),
         }
+    }
+
+    /// What the memory cache should hold now, if anything: only with file types selected.
+    fn cache_key(&self) -> Option<cache::Key> {
+        if self.cfg.memory_cache_mb == 0 || self.folder.types.is_empty() {
+            return None;
+        }
+        let mut types = self.folder.types.clone();
+        types.sort();
+        Some(cache::Key {
+            root: self.search_root.clone(),
+            types,
+            custom: self.cfg.custom_types.clone(),
+            hidden: self.folder.hidden,
+            no_ignore: self.folder.no_ignore,
+            max_filesize: self.cfg.max_file_size_mb.max(1) * 1024 * 1024,
+            limit: self.cfg.memory_cache_mb.saturating_mul(1024 * 1024),
+        })
+    }
+
+    /// Starts, replaces or drops the memory cache to match the current settings.
+    pub fn ensure_cache(&mut self) {
+        let key = self.cache_key();
+        if key.as_ref() == self.cache.as_ref().map(|c| c.key()) {
+            return;
+        }
+        self.cache = None;
+        if let Some(key) = key {
+            match Cache::start(key) {
+                Ok(c) => self.cache = Some(c),
+                Err(e) => self.message = Some(format!("memory cache off: {e}")),
+            }
+        }
+    }
+
+    /// Searches run from memory now.
+    pub fn cache_ready(&self) -> bool {
+        self.cache.as_ref().is_some_and(|c| c.ready())
+    }
+
+    pub fn cache_state(&self) -> Option<cache::State> {
+        self.cache.as_ref().map(|c| c.state())
     }
 
     fn narrow_key(&self) -> NarrowKey {
@@ -911,6 +1047,7 @@ impl App {
                 self.save_config();
             }
             KeyCode::Char('p') | KeyCode::Char('P') if alt => self.show_preview = !self.show_preview,
+            KeyCode::Char('c') | KeyCode::Char('C') if alt => self.cycle_case(),
             KeyCode::Left if alt => self.nudge_split(-(self.cfg.resize_step.max(1) as i32)),
             KeyCode::Right if alt => self.nudge_split(self.cfg.resize_step.max(1) as i32),
             KeyCode::Up if alt => self.recall_history(true),
@@ -1208,6 +1345,7 @@ impl App {
             item::AFTER_OPEN => if self.cfg.quit_after_open { "quit" } else { "stay open" }.into(),
             item::MAX_SIZE => self.cfg.max_file_size_mb.to_string(),
             item::SKIP_EXT => self.cfg.skip_extensions.join(", "),
+            item::MEMORY => self.cfg.memory_cache_mb.to_string(),
             item::MAX_FILES => self.cfg.max_files.to_string(),
             item::MIN_QUERY => self.cfg.min_query_len.to_string(),
             item::RESIZE_STEP => self.cfg.resize_step.to_string(),
@@ -1307,6 +1445,7 @@ impl App {
         match (i, num) {
             (item::MAX_SIZE, Ok(n)) if n > 0 => self.cfg.max_file_size_mb = n,
             (item::MAX_FILES, Ok(n)) if n > 0 => self.cfg.max_files = n as usize,
+            (item::MEMORY, Ok(n)) => self.cfg.memory_cache_mb = n,
             (item::MIN_QUERY, Ok(n)) if n > 0 => self.cfg.min_query_len = n as usize,
             (item::RESIZE_STEP, Ok(n)) if (1..=200).contains(&n) => self.cfg.resize_step = n as u16,
             (item::HISTORY_SIZE, Ok(n)) if n <= 10_000 => self.cfg.history_size = n as usize,
@@ -1369,6 +1508,7 @@ impl App {
             KeyCode::Enter => match cursor {
                 item::MAX_SIZE
                 | item::SKIP_EXT
+                | item::MEMORY
                 | item::MAX_FILES
                 | item::MIN_QUERY
                 | item::RESIZE_STEP
@@ -1550,6 +1690,36 @@ mod tests {
 
     fn names(app: &App) -> Vec<String> {
         app.files.iter().map(|f| f.rel.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn typing_searches_at_once_when_files_are_in_memory() {
+        let dir = temp_dir("instant");
+        std::fs::write(dir.join("a.cs"), "class OrderService {}\n").unwrap();
+        let typed = |app: &mut App| {
+            app.on_key(key(KeyCode::Char('O'), KeyModifiers::NONE));
+            app.on_key(key(KeyCode::Char('r'), KeyModifiers::NONE));
+            app.tick();
+            matches!(app.status, Status::Searching)
+        };
+        let mut disk = app_in(&dir, no_store(), Config::default(), vec![], false);
+        assert!(!typed(&mut disk), "from disk: waits for typing to pause");
+
+        let mut app = app_in(&dir, no_store(), Config::default(), vec!["cs".into()], false);
+        app.ensure_cache();
+        let start = Instant::now();
+        while !app.cache_ready() {
+            assert!(start.elapsed().as_secs() < 10, "cache did not load");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(typed(&mut app), "from memory: the next tick searches");
+        while matches!(app.status, Status::Searching) {
+            app.tick();
+        }
+        assert!(app.from_memory);
+        assert_eq!(names(&app), ["a.cs"]);
+        drop(app);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

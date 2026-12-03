@@ -1,4 +1,5 @@
 mod app;
+mod cache;
 mod config;
 mod editor;
 mod expr;
@@ -92,6 +93,7 @@ fn main() {
     let mut app = App::new(cfg, store, search_root, root, args.types, args.regex);
     app.message = warning;
     app.use_history(history::default_path());
+    app.ensure_cache();
 
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableFocusChange);

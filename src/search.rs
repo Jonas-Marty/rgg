@@ -4,7 +4,7 @@ use crate::config::{Case, Mode, Scope};
 use crate::expr::Filter;
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, sinks::Lossy};
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, sinks::Lossy};
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::types::{Types, TypesBuilder};
 use ignore::{WalkBuilder, WalkState};
@@ -141,6 +141,35 @@ pub fn build_skip(root: &Path, extensions: &[String]) -> Result<Option<Override>
     b.build().map(Some).map_err(|e| one_line(&e.to_string()))
 }
 
+/// A file held in memory by the cache (see `cache.rs`).
+#[derive(Clone)]
+pub struct MemFile {
+    pub path: Arc<Path>,
+    pub bytes: Arc<[u8]>,
+    pub repo: Arc<Path>,
+}
+
+/// The walker every search and the cache use, so both see exactly the same files.
+pub fn walk_builder(root: &Path, hidden: bool, no_ignore: bool, max_filesize: u64, types: Types, skip: Option<&Override>) -> WalkBuilder {
+    let mut wb = WalkBuilder::new(root);
+    wb.hidden(!hidden).max_filesize(Some(max_filesize)).types(types);
+    if let Some(skip) = skip {
+        wb.overrides(skip.clone());
+    }
+    if no_ignore {
+        wb.ignore(false).git_ignore(false).git_global(false).git_exclude(false).parents(false);
+    }
+    wb
+}
+
+/// Searches a file from disk, or its bytes when it is held in memory.
+fn search_source<M: Matcher, S: Sink>(searcher: &mut Searcher, matcher: M, path: &Path, bytes: Option<&[u8]>, sink: S) {
+    let _ = match bytes {
+        Some(b) => searcher.search_slice(matcher, b, sink),
+        None => searcher.search_path(matcher, path, sink),
+    };
+}
+
 /// What every worker thread of one search shares.
 #[derive(Clone)]
 struct Shared {
@@ -207,17 +236,21 @@ impl Worker {
     }
 
     /// Searches one file and sends its result. Returns false when the search must stop.
-    fn file(&mut self, path: &Path) -> bool {
+    /// `mem` holds the file's bytes and repository when it comes from the memory cache.
+    fn file(&mut self, path: &Path, mem: Option<(&[u8], &Arc<Path>)>) -> bool {
         let s = &self.s;
+        let bytes = mem.map(|(b, _)| b);
         let cancel = &s.cancel;
         let matcher = &s.matcher;
         let mut matches = Vec::new();
         let mut truncated = false;
         match s.filter.as_deref() {
             None => {
-                let _ = self.searcher.search_path(
+                search_source(
+                    &mut self.searcher,
                     matcher,
                     path,
+                    bytes,
                     Lossy(|lnum, line| {
                         matches.extend(occurrences(matcher, lnum, line));
                         if matches.len() > MAX_PER_FILE {
@@ -231,9 +264,11 @@ impl Worker {
             }
             // AND / NOT on the same line: lines with a positive term, then the expression.
             Some(f) if f.scope == Scope::Line => {
-                let _ = self.searcher.search_path(
+                search_source(
+                    &mut self.searcher,
                     matcher,
                     path,
+                    bytes,
                     Lossy(|lnum, line| {
                         if f.satisfied(f.mask(line.as_bytes())) != 0 {
                             matches.extend(occurrences(matcher, lnum, line));
@@ -253,9 +288,11 @@ impl Worker {
                 let mut seen = 0u64;
                 let mut lines: Vec<(u64, Vec<Occurrence>)> = Vec::new();
                 let mut kept = 0;
-                let _ = self.searcher.search_path(
+                search_source(
+                    &mut self.searcher,
                     &f.scan,
                     path,
+                    bytes,
                     Lossy(|lnum, line| {
                         let mask = f.mask(line.as_bytes());
                         seen |= mask;
@@ -291,8 +328,10 @@ impl Worker {
             return false;
         }
         let rel = path.strip_prefix(&s.root).unwrap_or(path).to_path_buf();
-        let dir = path.parent().unwrap_or(&s.root);
-        let repo = repo_of(dir, &mut self.repos, &self.fallback);
+        let repo = match mem {
+            Some((_, repo)) => repo.clone(),
+            None => repo_of(path.parent().unwrap_or(&s.root), &mut self.repos, &self.fallback),
+        };
         let file = FileResult { rel, repo, matches, truncated };
         self.s.tx.send(Msg::File { generation: self.s.generation, file }).is_ok()
     }
@@ -310,16 +349,7 @@ pub fn spawn(
 ) {
     std::thread::spawn(move || {
         let start = Instant::now();
-        let mut wb = WalkBuilder::new(&params.root);
-        wb.hidden(!params.hidden)
-            .max_filesize(Some(params.max_filesize))
-            .types(types);
-        if let Some(skip) = &params.skip {
-            wb.overrides(skip.clone());
-        }
-        if params.no_ignore {
-            wb.ignore(false).git_ignore(false).git_global(false).git_exclude(false).parents(false);
-        }
+        let wb = walk_builder(&params.root, params.hidden, params.no_ignore, params.max_filesize, types, params.skip.as_ref());
         let shared = Shared::new(&params, matcher, filter, generation, tx, cancel);
         wb.build_parallel().run(|| {
             let mut worker = Worker::new(&shared);
@@ -331,7 +361,7 @@ pub fn spawn(
                 if !entry.file_type().is_some_and(|t| t.is_file()) {
                     return WalkState::Continue;
                 }
-                if worker.file(entry.path()) { WalkState::Continue } else { WalkState::Quit }
+                if worker.file(entry.path(), None) { WalkState::Continue } else { WalkState::Quit }
             })
         });
         shared.finish(start);
@@ -348,10 +378,38 @@ pub fn spawn_list(
     tx: Sender<Msg>,
     cancel: Arc<AtomicBool>,
 ) {
+    let shared = Shared::new(&params, matcher, None, generation, tx, cancel);
+    spawn_each(shared, files.len(), move |worker, i| {
+        let path = worker.s.root.join(&files[i]);
+        worker.file(&path, None)
+    });
+}
+
+/// Like `spawn`, but searches files held in memory: no walking, no file opens.
+pub fn spawn_memory(
+    params: Params,
+    matcher: RegexMatcher,
+    filter: Option<Arc<Filter>>,
+    files: Arc<Vec<MemFile>>,
+    generation: u64,
+    tx: Sender<Msg>,
+    cancel: Arc<AtomicBool>,
+) {
+    let shared = Shared::new(&params, matcher, filter, generation, tx, cancel);
+    spawn_each(shared, files.len(), move |worker, i| {
+        let f = &files[i];
+        worker.file(&f.path, Some((&f.bytes, &f.repo)))
+    });
+}
+
+/// Runs `search(worker, i)` for every i in 0..n on all cores, on a background thread.
+fn spawn_each<F>(shared: Shared, n: usize, search: F)
+where
+    F: Fn(&mut Worker, usize) -> bool + Send + Sync + 'static,
+{
     std::thread::spawn(move || {
         let start = Instant::now();
-        let shared = Shared::new(&params, matcher, None, generation, tx, cancel);
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(files.len()).max(1);
+        let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).min(n).max(1);
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..threads {
@@ -359,8 +417,7 @@ pub fn spawn_list(
                     let mut worker = Worker::new(&shared);
                     while !worker.s.stopped() {
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(rel) = files.get(i) else { break };
-                        if !worker.file(&shared.root.join(rel)) {
+                        if i >= n || !search(&mut worker, i) {
                             break;
                         }
                     }

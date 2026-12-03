@@ -78,6 +78,9 @@ pub struct Config {
     /// Extensions never opened when no file type is selected (binary formats: opening
     /// them is the main cost of a search, and they never contain readable matches).
     pub skip_extensions: Vec<String>,
+    /// With file types selected, keep those files in memory (watched for changes) while
+    /// they total at most this many MB; 0 turns the cache off.
+    pub memory_cache_mb: u64,
     pub max_files: usize,
     pub min_query_len: usize,
     /// Columns Alt+←/→ moves the list/preview split.
@@ -106,6 +109,7 @@ impl Default for Config {
             quit_after_open: false,
             max_file_size_mb: 10,
             skip_extensions: DEFAULT_SKIP_EXTENSIONS.iter().map(|s| s.to_string()).collect(),
+            memory_cache_mb: 512,
             max_files: 10_000,
             min_query_len: 2,
             resize_step: 2,
