@@ -77,6 +77,25 @@ impl TypePicker {
         let by_glob = (0..self.all.len()).filter(|&i| !self.all[i].0.contains(&f) && self.all[i].1.to_lowercase().contains(&f));
         by_name.chain(by_glob).collect()
     }
+
+    /// A new type to offer when the filter is a file extension (`props`, `.props` or
+    /// `*.props`) that no type has: (name, glob). Shown as an extra row after the list.
+    pub fn proposal(&self) -> Option<(String, String)> {
+        let f = self.filter.trim();
+        let ext = f.strip_prefix("*.").or_else(|| f.strip_prefix('.')).unwrap_or(f);
+        if ext.is_empty() || !ext.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')) {
+            return None;
+        }
+        let name = ext.to_ascii_lowercase();
+        let glob = format!("*.{name}");
+        let taken = self.all.iter().any(|(n, globs)| *n == name || globs.split(", ").any(|g| g.eq_ignore_ascii_case(&glob)));
+        (!taken).then_some((name, glob))
+    }
+
+    /// Rows in the list: the visible types plus the proposal, if any.
+    pub fn rows(&self) -> usize {
+        self.visible().len() + usize::from(self.proposal().is_some())
+    }
 }
 
 pub struct SettingsState {
@@ -1317,6 +1336,15 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let visible = p.visible();
+        let rows = p.rows();
+        let on_proposal = p.cursor == visible.len() && rows > visible.len();
+        if on_proposal && matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+            self.create_proposed_type();
+            if key.code == KeyCode::Char(' ') {
+                return;
+            }
+        }
+        let Popup::Types(p) = &mut self.popup else { return };
         match key.code {
             KeyCode::Esc => self.popup = Popup::None,
             KeyCode::Enter => {
@@ -1327,9 +1355,9 @@ impl App {
                 }
             }
             KeyCode::Up => p.cursor = p.cursor.saturating_sub(1),
-            KeyCode::Down => p.cursor = (p.cursor + 1).min(visible.len().saturating_sub(1)),
+            KeyCode::Down => p.cursor = (p.cursor + 1).min(rows.saturating_sub(1)),
             KeyCode::PageUp => p.cursor = p.cursor.saturating_sub(10),
-            KeyCode::PageDown => p.cursor = (p.cursor + 10).min(visible.len().saturating_sub(1)),
+            KeyCode::PageDown => p.cursor = (p.cursor + 10).min(rows.saturating_sub(1)),
             KeyCode::Char('a') if ctrl && !alt => p.selected.clear(),
             KeyCode::Char(' ') => {
                 if let Some(&i) = visible.get(p.cursor) {
@@ -1351,6 +1379,23 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Saves the type the picker offers for its filter to `[custom_types]` and selects it.
+    /// The filter is cleared, so the list shows the new type among the others.
+    fn create_proposed_type(&mut self) {
+        let Popup::Types(p) = &self.popup else { return };
+        let Some((name, glob)) = p.proposal() else { return };
+        self.cfg.custom_types.insert(name.clone(), vec![glob]);
+        self.cfg_dirty = true;
+        self.save_config();
+        let all = search::type_definitions(&self.cfg.custom_types);
+        let Popup::Types(p) = &mut self.popup else { return };
+        p.all = all;
+        p.selected.insert(name.clone());
+        p.filter.clear();
+        p.cursor = p.visible().iter().position(|&i| p.all[i].0 == name).unwrap_or(0);
+        p.offset = 0;
     }
 
     pub fn setting_value(&self, i: usize) -> String {
@@ -1853,6 +1898,62 @@ mod tests {
         app.folder.types = vec!["data".into()];
         search(&mut app, "foo");
         assert_eq!(names(&app), ["b.dat"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn type_picker_offers_a_new_type_for_an_unknown_extension() {
+        let dir = temp_dir("new-type");
+        std::fs::write(dir.join("a.slnx"), "foo
+").unwrap();
+        std::fs::write(dir.join("b.txt"), "foo
+").unwrap();
+        let mut app = app_in(&dir, no_store(), Config::default(), vec![], false);
+        let types = |app: &mut App, text: &str| {
+            app.on_key(key(KeyCode::Char('t'), KeyModifiers::CONTROL));
+            for c in text.chars() {
+                app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+        };
+        let proposal = |app: &App| match &app.popup {
+            Popup::Types(p) => p.proposal(),
+            _ => panic!("picker not open"),
+        };
+
+        // Known name or a glob some type has: nothing to offer.
+        for known in ["props", "*.props", "rust", ".csproj"] {
+            types(&mut app, known);
+            assert_eq!(proposal(&app), None, "{known}");
+            app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        }
+        types(&mut app, "a/b");
+        assert_eq!(proposal(&app), None, "not an extension");
+        app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        types(&mut app, "*.slnx");
+        assert_eq!(proposal(&app), Some(("slnx".into(), "*.slnx".into())));
+        // No type matches, so the proposal is the only row; Enter adds it and applies.
+        app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.popup, Popup::None));
+        assert_eq!(app.cfg.custom_types.get("slnx"), Some(&vec!["*.slnx".to_string()]));
+        assert_eq!(app.folder.types, ["slnx"]);
+        search(&mut app, "foo");
+        assert_eq!(names(&app), ["a.slnx"]);
+
+        // Space adds it and keeps the picker open, with the filter cleared.
+        types(&mut app, "abc");
+        let rows = match &app.popup {
+            Popup::Types(p) => p.rows(),
+            _ => unreachable!(),
+        };
+        for _ in 1..rows {
+            app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+        }
+        app.on_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+        let Popup::Types(p) = &app.popup else { panic!("picker closed") };
+        assert!(p.filter.is_empty());
+        assert!(p.selected.contains("abc") && p.selected.contains("slnx"));
+        assert!(app.cfg.custom_types.contains_key("abc"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

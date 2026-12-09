@@ -490,6 +490,7 @@ fn draw_types(f: &mut Frame, app: &mut App) {
     f.set_cursor_position((filter.x + 8 + p.filter.chars().count() as u16, filter.y));
 
     let visible = p.visible();
+    let proposal = p.proposal();
     let h = list.height as usize;
     if p.cursor < p.offset {
         p.offset = p.cursor;
@@ -521,6 +522,20 @@ fn draw_types(f: &mut Frame, app: &mut App) {
             Line::from(Span::styled(text, style))
         })
         .collect();
+    let mut lines = lines;
+    if let Some((name, glob)) = &proposal {
+        let k = visible.len();
+        if k >= p.offset && k < p.offset + h {
+            let cursor = k == p.cursor;
+            let text = format!("{}+ new type {name:<8} {glob}   Space add · Enter add and ok", if cursor { "▶ " } else { "  " });
+            let text: String = text.chars().take(w).collect();
+            let mut style = Style::default().fg(Color::Yellow);
+            if cursor {
+                style = style.bg(SEL_BG).add_modifier(Modifier::BOLD);
+            }
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+    }
     f.render_widget(Paragraph::new(lines), list);
     f.render_widget(
         Paragraph::new(Span::styled(

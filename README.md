@@ -15,7 +15,7 @@ rgg [PATH] [-t TYPE]... [--regex]
 
 - Ctrl+R literal/regex · Ctrl+T file types · Ctrl+O settings · Ctrl+L per-file/per-match list · Alt+W wrap · Alt+P hide/show preview · Alt+←/→ or drag the pane border to resize · Alt+↑/↓ search history · F1 help.
 - Config: `%USERPROFILE%\.rgg\config.toml`. File types, hidden, ignored and mode are remembered per git root.
-- File types are ripgrep's list plus `xaml` and `props`. The Ctrl+T filter matches names and extensions, so `props` also finds `msbuild`. To add an extension that is missing, define your own type in the config; it shows up in Ctrl+T and works with `-t`. Using a built-in name replaces that type's patterns.
+- File types are ripgrep's list plus `xaml` and `props`. The Ctrl+T filter matches names and extensions, so `props` also finds `msbuild`. For an extension no type has, type it in the filter and pick the `+ new type` row (Space adds, Enter adds and closes). For several extensions in one type, define it in the config; it shows up in Ctrl+T and works with `-t`. Using a built-in name replaces that type's patterns.
 
   ```toml
   [custom_types]
