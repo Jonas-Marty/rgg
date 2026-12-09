@@ -13,7 +13,8 @@ use config::{Config, clean_canonical, git_root};
 use ratatui::crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event, KeyEventKind,
 };
-use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use ratatui::crossterm::{execute, queue};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -109,11 +110,19 @@ fn main() {
 
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     loop {
+        // One frame at a time: without this, a terminal may paint mid-frame and show the
+        // cursor next to the last changed cell (e.g. the loading spinner) instead of in the
+        // search box. Terminals without synchronized updates ignore both sequences.
+        let _ = queue!(std::io::stdout(), BeginSynchronizedUpdate);
         terminal.draw(|f| ui::draw(f, app))?;
+        let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);
         let timeout = if app.preview_pending() {
             Duration::from_millis(2)
         } else if app.is_busy() {
             Duration::from_millis(30)
+        } else if app.cache_loading() {
+            // Keeps the loading spinner turning.
+            Duration::from_millis(100)
         } else {
             Duration::from_millis(250)
         };

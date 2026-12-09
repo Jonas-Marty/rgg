@@ -231,6 +231,8 @@ pub struct App {
     cache: Option<Cache>,
     /// The running/shown search read from the memory cache.
     pub from_memory: bool,
+    /// The running search follows the cache while it loads (see `search::Feed`).
+    following: bool,
     /// Files the shown (empty, exact-case) result would have ignoring case; counted from memory.
     pub ignore_case_hits: Option<usize>,
     /// Counting search for `ignore_case_hits`: generation it belongs to, results, files so far.
@@ -324,6 +326,7 @@ impl App {
             narrowed: false,
             cache: None,
             from_memory: false,
+            following: false,
             ignore_case_hits: None,
             probe: None,
             preview: None,
@@ -516,6 +519,15 @@ impl App {
                 _ => {}
             }
         }
+        // The cache gave up loading (over the limit) under a search that followed it: that
+        // search never finishes, so run it again from disk.
+        if self.following
+            && matches!(self.status, Status::Searching)
+            && matches!(self.cache_state(), Some(cache::State::TooBig))
+        {
+            self.start_search();
+            changed = true;
+        }
         changed | self.tick_probe()
     }
 
@@ -638,12 +650,24 @@ impl App {
         if let Some(files) = self.cache.as_ref().and_then(|c| c.snapshot()) {
             // Everything is in memory: faster than narrowing, and always current.
             self.from_memory = true;
+            self.following = false;
             self.narrowed = false;
             self.running_narrowable = None;
             search::spawn_memory(params, matcher, filter, files, self.generation, self.tx.clone(), self.cancel.clone());
             return;
         }
+        if let Some(feed) = self.cache.as_ref().and_then(|c| c.feed()) {
+            // Still loading: search the files as the cache reads them instead of reading
+            // them a second time from disk.
+            self.from_memory = true;
+            self.following = true;
+            self.narrowed = false;
+            self.running_narrowable = None;
+            search::spawn_feed(params, matcher, filter, feed, self.generation, self.tx.clone(), self.cancel.clone());
+            return;
+        }
         self.from_memory = false;
+        self.following = false;
         let literal = self.folder.mode == Mode::Literal && filter.is_none();
         let narrow_to = if literal { self.narrow_files() } else { None };
         self.running_narrowable = literal.then(|| (self.narrow_key(), self.query.clone()));
@@ -698,6 +722,11 @@ impl App {
     /// Searches run from memory now.
     pub fn cache_ready(&self) -> bool {
         self.cache.as_ref().is_some_and(|c| c.ready())
+    }
+
+    /// The cache is still reading files (its spinner needs redraws).
+    pub fn cache_loading(&self) -> bool {
+        matches!(self.cache_state(), Some(cache::State::Loading { .. }))
     }
 
     pub fn cache_state(&self) -> Option<cache::State> {

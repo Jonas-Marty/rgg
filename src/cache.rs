@@ -4,7 +4,7 @@
 //! Defender). With the contents in memory, a search is a plain scan over bytes. Used only
 //! with selected file types, and only while the files fit under a size limit.
 
-use crate::search::{self, CustomTypes, MemFile, repo_of};
+use crate::search::{self, CustomTypes, Feed, FeedItem, MemFile, repo_of};
 use ignore::types::Types;
 use ignore::{WalkBuilder, WalkState};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// Events that arrive within this time of each other are applied together.
@@ -54,10 +54,12 @@ struct Data {
 }
 
 impl Data {
-    fn insert(&mut self, path: &Path, bytes: Vec<u8>, fallback: &Arc<Path>) {
+    fn insert(&mut self, path: &Path, bytes: Vec<u8>, fallback: &Arc<Path>) -> MemFile {
         let repo = repo_of(path.parent().unwrap_or(path), &mut self.repos, fallback);
         let path: Arc<Path> = Arc::from(path);
-        self.put(MemFile { path, bytes: Arc::from(bytes), repo });
+        let file = MemFile { path, bytes: Arc::from(bytes), repo };
+        self.put(file.clone());
+        file
     }
 
     fn put(&mut self, file: MemFile) {
@@ -104,6 +106,15 @@ struct Listing {
     dirs: HashSet<PathBuf>,
 }
 
+/// The files of the first load in the order they were read, for searches that start
+/// before loading has finished (see `Feed`).
+#[derive(Default)]
+struct Log {
+    files: Vec<MemFile>,
+    /// `Some(false)`: loading finished; `Some(true)`: it broke off (over the limit, or stopped).
+    end: Option<bool>,
+}
+
 struct Inner {
     key: Key,
     types: Types,
@@ -116,6 +127,8 @@ struct Inner {
     stop: AtomicBool,
     loaded_files: AtomicUsize,
     loaded_bytes: AtomicU64,
+    log: Mutex<Log>,
+    log_cv: Condvar,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -148,8 +161,9 @@ impl Inner {
     }
 
     /// Reads every file under `root`, in parallel. `None` when stopped, or when `used` bytes
-    /// already held plus these would exceed the limit.
-    fn fill(&self, root: &Path, used: u64) -> Option<Data> {
+    /// already held plus these would exceed the limit. With `publish`, every file is also
+    /// handed to searches waiting on the log as soon as it is read.
+    fn fill(&self, root: &Path, used: u64, publish: bool) -> Option<Data> {
         let out = Mutex::new(Data::default());
         let over = AtomicBool::new(false);
         self.walker(root, None).build_parallel().run(|| {
@@ -167,10 +181,15 @@ impl Inner {
                         self.loaded_files.fetch_add(1, Ordering::Relaxed);
                         self.loaded_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                         let mut d = lock(&out);
-                        d.insert(entry.path(), bytes, &self.fallback);
+                        let file = d.insert(entry.path(), bytes, &self.fallback);
                         if used + d.bytes > self.key.limit {
                             over.store(true, Ordering::Relaxed);
                             return WalkState::Quit;
+                        }
+                        drop(d);
+                        if publish {
+                            lock(&self.log).files.push(file);
+                            self.log_cv.notify_all();
                         }
                     }
                     _ => {}
@@ -192,13 +211,18 @@ impl Inner {
         }
     }
 
-    fn reload(&self) {
-        match self.fill(&self.key.root, 0) {
+    /// Reads everything again. Returns false when it no longer fits (or was stopped).
+    fn reload(&self, publish: bool) -> bool {
+        match self.fill(&self.key.root, 0, publish) {
             Some(d) => {
                 *self.write() = d;
                 self.changed();
+                true
             }
-            None => self.give_up(),
+            None => {
+                self.give_up();
+                false
+            }
         }
     }
 
@@ -221,8 +245,10 @@ impl Inner {
 
     /// Loads everything, then keeps it current until the watcher goes away.
     fn run(&self, rx: Receiver<notify::Result<Event>>) {
-        self.reload();
+        let complete = self.reload(true);
         self.ready.store(true, Ordering::Relaxed);
+        lock(&self.log).end = Some(!complete);
+        self.log_cv.notify_all();
         loop {
             let Ok(first) = rx.recv() else { return };
             let mut batch = vec![first];
@@ -272,7 +298,7 @@ impl Inner {
             matches!(name, ".gitignore" | ".ignore" | ".rgignore")
         });
         if rescan || paths.len() > MAX_BATCH {
-            self.reload();
+            self.reload(false);
             return;
         }
         // Parents before children, so a new folder is known before its files are looked at.
@@ -287,14 +313,16 @@ impl Inner {
             let listing = listings.entry(parent.to_path_buf()).or_insert_with(|| self.list(parent));
             if listing.files.contains(&p) {
                 match std::fs::read(&p) {
-                    Ok(bytes) => self.write().insert(&p, bytes, &self.fallback),
+                    Ok(bytes) => {
+                        self.write().insert(&p, bytes, &self.fallback);
+                    }
                     Err(_) => self.write().remove_tree(&p),
                 }
             } else if listing.dirs.contains(&p) {
                 // A new or renamed folder: everything in it is new.
                 if !self.read().dirs.contains(&p) {
                     let used = self.read().bytes;
-                    match self.fill(&p, used) {
+                    match self.fill(&p, used, false) {
                         Some(d) => self.write().merge(d),
                         None => return self.give_up(),
                     }
@@ -307,6 +335,24 @@ impl Inner {
             return self.give_up();
         }
         self.changed();
+    }
+}
+
+impl Feed for Inner {
+    fn next(&self, i: usize, stopped: &dyn Fn() -> bool) -> FeedItem {
+        let mut log = lock(&self.log);
+        loop {
+            if let Some(f) = log.files.get(i) {
+                return FeedItem::File(f.clone());
+            }
+            match log.end {
+                Some(false) => return FeedItem::End,
+                Some(true) => return FeedItem::Aborted,
+                // A stopped search is cancelled: it reports nothing either way.
+                None if stopped() || self.stopped() => return FeedItem::End,
+                None => log = self.log_cv.wait_timeout(log, SETTLE).unwrap_or_else(|e| e.into_inner()).0,
+            }
+        }
     }
 }
 
@@ -338,6 +384,8 @@ impl Cache {
             stop: AtomicBool::new(false),
             loaded_files: AtomicUsize::new(0),
             loaded_bytes: AtomicU64::new(0),
+            log: Mutex::new(Log::default()),
+            log_cv: Condvar::new(),
         });
         let worker = inner.clone();
         std::thread::spawn(move || worker.run(rx));
@@ -366,6 +414,13 @@ impl Cache {
     /// Loaded and under the limit: searches can run from memory.
     pub fn ready(&self) -> bool {
         self.inner.ready.load(Ordering::Relaxed) && !self.inner.too_big.load(Ordering::Relaxed)
+    }
+
+    /// While loading: the files as they are read, for a search that can't wait (see `Feed`).
+    pub fn feed(&self) -> Option<Arc<dyn Feed>> {
+        let i = &self.inner;
+        let loading = !i.ready.load(Ordering::Relaxed) && !i.too_big.load(Ordering::Relaxed);
+        loading.then(|| i.clone() as Arc<dyn Feed>)
     }
 
     /// All cached files, once loading has finished and they fit under the limit.
@@ -448,6 +503,10 @@ mod tests {
         let c = Cache::start(key(&dir, 1 << 20)).unwrap();
         eventually("loaded", || matches!(c.state(), State::Ready { .. }));
         assert_eq!(names(&c), ["src/a.cs"], "type filter and .gitignore apply");
+        let never = || false;
+        assert!(matches!(c.inner.next(0, &never), FeedItem::File(f) if f.path.ends_with("a.cs")), "load order log");
+        assert!(matches!(c.inner.next(1, &never), FeedItem::End));
+        assert!(c.feed().is_none(), "loaded: searches use the snapshot");
         assert_eq!(c.snapshot().unwrap()[0].repo.as_ref(), dir.as_path());
 
         std::fs::write(dir.join("src/a.cs"), "class A2 {}").unwrap();
@@ -476,6 +535,7 @@ mod tests {
         let c = Cache::start(key(&dir, 1000)).unwrap();
         eventually("gave up", || c.state() == State::TooBig);
         assert!(c.snapshot().is_none());
+        eventually("log closed", || matches!(c.inner.next(5, &|| false), FeedItem::Aborted));
         drop(c);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -105,9 +105,6 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 if app.narrowed {
                     spans.push(Span::styled(" · within previous results", Style::default().fg(DIM)));
                 }
-                if app.from_memory {
-                    spans.push(Span::styled(" · in memory", Style::default().fg(DIM)));
-                }
                 Line::from(spans)
             }
             Status::Error(e) => Line::from(Span::styled(format!(" {e}"), Style::default().fg(Color::Red))),
@@ -119,21 +116,6 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             format!(" · {} truncated (>{} per file)", app.truncated_files, MAX_PER_FILE),
             Style::default().fg(Color::Yellow),
         ));
-    }
-
-    if app.message.is_none() && !matches!(app.status, Status::Error(_)) {
-        let mb = |b: u64| b.div_ceil(1024 * 1024);
-        match app.cache_state() {
-            Some(cache::State::Loading { files, bytes }) => line1.spans.push(Span::styled(
-                format!(" · loading memory cache: {files} files, {} MB", mb(bytes)),
-                Style::default().fg(DIM),
-            )),
-            Some(cache::State::TooBig) => line1.spans.push(Span::styled(
-                format!(" · memory cache off: over {} MB", app.cfg.memory_cache_mb),
-                Style::default().fg(DIM),
-            )),
-            _ => {}
-        }
     }
 
     let mark = if app.folder_saved { "●" } else { "" };
@@ -157,6 +139,15 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         tags.push(Span::raw(" "));
         tags.push(tag(format!("AND per {}", app.scope_name()), false));
     }
+    // Memory cache, before the types: a long type list may be cut off.
+    if let Some(state) = app.cache_state() {
+        tags.push(Span::raw(" "));
+        tags.push(match state {
+            cache::State::Loading { files, .. } => tag(format!("{} RAM {}", spinner(), short_count(files)), false),
+            cache::State::Ready { .. } => tag("RAM".into(), false),
+            cache::State::TooBig => Span::styled("[RAM off]", Style::default().fg(DIM)),
+        });
+    }
     tags.push(Span::raw(" "));
     tags.push(tag(
         if app.folder.types.is_empty() { "all types".into() } else { app.folder.types.join(", ") },
@@ -171,6 +162,18 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         tags.push(tag("no-ignore".into(), true));
     }
     f.render_widget(Paragraph::new(vec![line1, Line::from(tags)]), area);
+}
+
+/// One-character spinner, advancing every 100 ms.
+fn spinner() -> char {
+    const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    FRAMES[(ms / 100 % FRAMES.len() as u128) as usize]
+}
+
+/// `950`, `12k`: short enough for a tag.
+fn short_count(n: usize) -> String {
+    if n < 1000 { n.to_string() } else { format!("{}k", n / 1000) }
 }
 
 /// Shortens from the left so the end (file name) stays visible.
@@ -574,6 +577,7 @@ fn draw_help(f: &mut Frame) {
         ("Enter", "open in editor at match"),
         ("Ctrl+R", "toggle literal / regex"),
         ("Alt+C", "case: smart / ignore / sensitive"),
+        ("[RAM] tag", "files in RAM · off: over limit"),
         ("Ctrl+T", "file type picker"),
         ("Ctrl+L", "toggle per-file / per-match list"),
         ("a AND b / a OR b / NOT c", "search expression"),
@@ -675,6 +679,7 @@ mod tests {
         let s = screen(&mut app);
         println!("{s}");
         assert!(s.contains("[smart: Aa]"));
+        assert!(s.contains("[RAM] [cs]"), "cache tag before the types");
         assert!(s.contains("No matches."));
         assert!(s.contains("\"S\" is upper case"));
         assert!(s.contains("1 file matches ignoring case."));

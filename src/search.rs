@@ -380,8 +380,9 @@ pub fn spawn_list(
 ) {
     let shared = Shared::new(&params, matcher, None, generation, tx, cancel);
     spawn_each(shared, files.len(), move |worker, i| {
-        let path = worker.s.root.join(&files[i]);
-        worker.file(&path, None)
+        let Some(rel) = files.get(i) else { return Step::End };
+        let path = worker.s.root.join(rel);
+        Step::from(worker.file(&path, None))
     });
 }
 
@@ -397,34 +398,94 @@ pub fn spawn_memory(
 ) {
     let shared = Shared::new(&params, matcher, filter, generation, tx, cancel);
     spawn_each(shared, files.len(), move |worker, i| {
-        let f = &files[i];
-        worker.file(&f.path, Some((&f.bytes, &f.repo)))
+        let Some(f) = files.get(i) else { return Step::End };
+        Step::from(worker.file(&f.path, Some((&f.bytes, &f.repo))))
     });
 }
 
-/// Runs `search(worker, i)` for every i in 0..n on all cores, on a background thread.
+/// Files that arrive one by one, e.g. while the memory cache is still loading.
+pub trait Feed: Send + Sync {
+    /// File number `i`, waiting until it is there. Waiting ends early when `stopped()`.
+    fn next(&self, i: usize, stopped: &dyn Fn() -> bool) -> FeedItem;
+}
+
+pub enum FeedItem {
+    File(MemFile),
+    /// No file `i`: all files have arrived (or the search was stopped).
+    End,
+    /// The feed broke off before all files arrived; the search is incomplete.
+    Aborted,
+}
+
+/// Like `spawn_memory`, but searches the files of `feed` as they arrive. When the feed
+/// aborts, the search ends without `Msg::Done`, so the caller knows to search again.
+pub fn spawn_feed(
+    params: Params,
+    matcher: RegexMatcher,
+    filter: Option<Arc<Filter>>,
+    feed: Arc<dyn Feed>,
+    generation: u64,
+    tx: Sender<Msg>,
+    cancel: Arc<AtomicBool>,
+) {
+    let shared = Shared::new(&params, matcher, filter, generation, tx, cancel);
+    spawn_each(shared, usize::MAX, move |worker, i| {
+        let stopped = || worker.s.stopped();
+        match feed.next(i, &stopped) {
+            FeedItem::File(f) => Step::from(worker.file(&f.path, Some((&f.bytes, &f.repo)))),
+            FeedItem::End => Step::End,
+            FeedItem::Aborted => Step::Abort,
+        }
+    });
+}
+
+/// What a worker does after one item of `spawn_each`.
+enum Step {
+    Next,
+    /// Nothing more for this worker (no items left, or the search must stop).
+    End,
+    /// Stop all workers, and don't report the search as done.
+    Abort,
+}
+
+impl From<bool> for Step {
+    fn from(go_on: bool) -> Self {
+        if go_on { Step::Next } else { Step::End }
+    }
+}
+
+/// Runs `search(worker, i)` for i = 0, 1, … on up to `n` cores, on a background thread,
+/// until every worker got `Step::End` (or one got `Step::Abort`).
 fn spawn_each<F>(shared: Shared, n: usize, search: F)
 where
-    F: Fn(&mut Worker, usize) -> bool + Send + Sync + 'static,
+    F: Fn(&mut Worker, usize) -> Step + Send + Sync + 'static,
 {
     std::thread::spawn(move || {
         let start = Instant::now();
         let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).min(n).max(1);
         let next = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
                     let mut worker = Worker::new(&shared);
-                    while !worker.s.stopped() {
+                    while !worker.s.stopped() && !aborted.load(Ordering::Relaxed) {
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= n || !search(&mut worker, i) {
-                            break;
+                        match search(&mut worker, i) {
+                            Step::Next => {}
+                            Step::End => break,
+                            Step::Abort => {
+                                aborted.store(true, Ordering::Relaxed);
+                                break;
+                            }
                         }
                     }
                 });
             }
         });
-        shared.finish(start);
+        if !aborted.load(Ordering::Relaxed) {
+            shared.finish(start);
+        }
     });
 }
 
@@ -598,6 +659,66 @@ mod tests {
         assert_eq!(names, vec![PathBuf::from("a.txt"), PathBuf::from("c.txt")]);
         assert_eq!(res[0].matches[0].col, 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Files handed out one at a time from another thread, like a loading cache.
+    struct SlowFeed {
+        files: std::sync::Mutex<(Vec<MemFile>, Option<bool>)>, // files, finished (Some(true) = aborted)
+        cv: std::sync::Condvar,
+    }
+
+    impl Feed for SlowFeed {
+        fn next(&self, i: usize, stopped: &dyn Fn() -> bool) -> FeedItem {
+            let mut g = self.files.lock().unwrap();
+            loop {
+                if let Some(f) = g.0.get(i) {
+                    return FeedItem::File(f.clone());
+                }
+                match g.1 {
+                    Some(false) => return FeedItem::End,
+                    Some(true) => return FeedItem::Aborted,
+                    None if stopped() => return FeedItem::End,
+                    None => g = self.cv.wait_timeout(g, Duration::from_millis(20)).unwrap().0,
+                }
+            }
+        }
+    }
+
+    fn feed_run(abort: bool) -> (Vec<String>, bool) {
+        let root = std::env::temp_dir();
+        let feed = Arc::new(SlowFeed { files: std::sync::Mutex::new((Vec::new(), None)), cv: std::sync::Condvar::new() });
+        let (tx, rx) = mpsc::channel();
+        let (matcher, _) = crate::expr::compile("foo", Mode::Literal, Case::Smart, Scope::Line).unwrap();
+        spawn_feed(params(&root, &[]), matcher, None, feed.clone(), 1, tx, Arc::new(AtomicBool::new(false)));
+        for (name, text) in [("a.cs", "foo"), ("b.cs", "bar"), ("c.cs", "foo foo")] {
+            std::thread::sleep(Duration::from_millis(30));
+            let path: Arc<Path> = Arc::from(root.join(name).as_path());
+            let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
+            feed.files.lock().unwrap().0.push(MemFile { path, bytes, repo: Arc::from(root.as_path()) });
+            feed.cv.notify_all();
+        }
+        feed.files.lock().unwrap().1 = Some(abort);
+        feed.cv.notify_all();
+        let mut names = Vec::new();
+        let mut done = false;
+        while let Ok(msg) = rx.recv_timeout(Duration::from_secs(5)) {
+            match msg {
+                Msg::File { file, .. } => names.push(file.rel.to_string_lossy().into_owned()),
+                Msg::Done { .. } => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        names.sort();
+        (names, done)
+    }
+
+    #[test]
+    fn feed_search_follows_files_as_they_arrive() {
+        assert_eq!(feed_run(false), (vec!["a.cs".to_string(), "c.cs".to_string()], true));
+        let (_, done) = feed_run(true);
+        assert!(!done, "an aborted feed never reports the search as done");
     }
 
     #[test]
