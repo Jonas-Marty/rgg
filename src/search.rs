@@ -84,7 +84,7 @@ pub fn build_matcher(query: &str, mode: Mode, case: Case) -> Result<RegexMatcher
 }
 
 /// Types ripgrep doesn't ship but rgg's users need.
-const EXTRA_TYPES: &[(&str, &[&str])] = &[("xaml", &["*.xaml", "*.axaml"])];
+const EXTRA_TYPES: &[(&str, &[&str])] = &[("xaml", &["*.xaml", "*.axaml"]), ("props", &["*.props"])];
 
 /// User-defined types from the config: name → globs. They add to or replace built-in types.
 pub type CustomTypes = BTreeMap<String, Vec<String>>;

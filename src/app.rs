@@ -71,8 +71,11 @@ pub struct TypePicker {
 
 impl TypePicker {
     pub fn visible(&self) -> Vec<usize> {
+        // Names first, then types whose globs match, so "props" also finds `msbuild`.
         let f = self.filter.to_lowercase();
-        (0..self.all.len()).filter(|&i| self.all[i].0.contains(&f)).collect()
+        let by_name = (0..self.all.len()).filter(|&i| self.all[i].0.contains(&f));
+        let by_glob = (0..self.all.len()).filter(|&i| !self.all[i].0.contains(&f) && self.all[i].1.to_lowercase().contains(&f));
+        by_name.chain(by_glob).collect()
     }
 }
 
