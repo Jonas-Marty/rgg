@@ -10,9 +10,9 @@ use ignore::types::{Types, TypesBuilder};
 use ignore::{WalkBuilder, WalkState};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Maximum bytes of line text kept for list display.
@@ -57,8 +57,15 @@ pub struct FileResult {
 }
 
 pub enum Msg {
-    File { generation: u64, file: FileResult },
-    Done { generation: u64, elapsed: Duration, limit_reached: bool },
+    File {
+        generation: u64,
+        file: FileResult,
+    },
+    Done {
+        generation: u64,
+        elapsed: Duration,
+        limit_reached: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +91,8 @@ pub fn build_matcher(query: &str, mode: Mode, case: Case) -> Result<RegexMatcher
 }
 
 /// Types ripgrep doesn't ship but rgg's users need.
-const EXTRA_TYPES: &[(&str, &[&str])] = &[("xaml", &["*.xaml", "*.axaml"]), ("props", &["*.props"])];
+const EXTRA_TYPES: &[(&str, &[&str])] =
+    &[("xaml", &["*.xaml", "*.axaml"]), ("props", &["*.props"])];
 
 /// User-defined types from the config: name → globs. They add to or replace built-in types.
 pub type CustomTypes = BTreeMap<String, Vec<String>>;
@@ -93,11 +101,17 @@ pub type CustomTypes = BTreeMap<String, Vec<String>>;
 fn types_builder(custom: &CustomTypes) -> Result<TypesBuilder, String> {
     let mut b = TypesBuilder::new();
     b.add_defaults();
-    let extras = EXTRA_TYPES.iter().map(|(n, g)| (n.to_string(), g.iter().map(|g| g.to_string()).collect::<Vec<_>>()));
+    let extras = EXTRA_TYPES.iter().map(|(n, g)| {
+        (
+            n.to_string(),
+            g.iter().map(|g| g.to_string()).collect::<Vec<_>>(),
+        )
+    });
     for (name, globs) in extras.chain(custom.iter().map(|(n, g)| (n.clone(), g.clone()))) {
         b.clear(&name);
         for g in &globs {
-            b.add(&name, g).map_err(|e| format!("custom type {name}: {}", one_line(&e.to_string())))?;
+            b.add(&name, g)
+                .map_err(|e| format!("custom type {name}: {}", one_line(&e.to_string())))?;
         }
     }
     Ok(b)
@@ -113,7 +127,9 @@ pub fn build_types(selected: &[String], custom: &CustomTypes) -> Result<Types, S
 
 /// All known types as (name, globs joined).
 pub fn type_definitions(custom: &CustomTypes) -> Vec<(String, String)> {
-    let Ok(b) = types_builder(custom) else { return Vec::new() };
+    let Ok(b) = types_builder(custom) else {
+        return Vec::new();
+    };
     b.definitions()
         .into_iter()
         .map(|d| (d.name().to_string(), d.globs().join(", ")))
@@ -131,11 +147,13 @@ pub fn build_skip(root: &Path, extensions: &[String]) -> Result<Option<Override>
         return Ok(None);
     }
     let mut b = OverrideBuilder::new(root);
-    b.case_insensitive(true).map_err(|e| one_line(&e.to_string()))?;
+    b.case_insensitive(true)
+        .map_err(|e| one_line(&e.to_string()))?;
     for ext in extensions {
         let ext = ext.trim().trim_start_matches("*.").trim_start_matches('.');
         if !ext.is_empty() {
-            b.add(&format!("!*.{ext}")).map_err(|e| format!("skip extension {ext}: {}", one_line(&e.to_string())))?;
+            b.add(&format!("!*.{ext}"))
+                .map_err(|e| format!("skip extension {ext}: {}", one_line(&e.to_string())))?;
         }
     }
     b.build().map(Some).map_err(|e| one_line(&e.to_string()))
@@ -150,20 +168,39 @@ pub struct MemFile {
 }
 
 /// The walker every search and the cache use, so both see exactly the same files.
-pub fn walk_builder(root: &Path, hidden: bool, no_ignore: bool, max_filesize: u64, types: Types, skip: Option<&Override>) -> WalkBuilder {
+pub fn walk_builder(
+    root: &Path,
+    hidden: bool,
+    no_ignore: bool,
+    max_filesize: u64,
+    types: Types,
+    skip: Option<&Override>,
+) -> WalkBuilder {
     let mut wb = WalkBuilder::new(root);
-    wb.hidden(!hidden).max_filesize(Some(max_filesize)).types(types);
+    wb.hidden(!hidden)
+        .max_filesize(Some(max_filesize))
+        .types(types);
     if let Some(skip) = skip {
         wb.overrides(skip.clone());
     }
     if no_ignore {
-        wb.ignore(false).git_ignore(false).git_global(false).git_exclude(false).parents(false);
+        wb.ignore(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .parents(false);
     }
     wb
 }
 
 /// Searches a file from disk, or its bytes when it is held in memory.
-fn search_source<M: Matcher, S: Sink>(searcher: &mut Searcher, matcher: M, path: &Path, bytes: Option<&[u8]>, sink: S) {
+fn search_source<M: Matcher, S: Sink>(
+    searcher: &mut Searcher,
+    matcher: M,
+    path: &Path,
+    bytes: Option<&[u8]>,
+    sink: S,
+) {
     let _ = match bytes {
         Some(b) => searcher.search_slice(matcher, b, sink),
         None => searcher.search_path(matcher, path, sink),
@@ -185,7 +222,14 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(params: &Params, matcher: RegexMatcher, filter: Option<Arc<Filter>>, generation: u64, tx: Sender<Msg>, cancel: Arc<AtomicBool>) -> Self {
+    fn new(
+        params: &Params,
+        matcher: RegexMatcher,
+        filter: Option<Arc<Filter>>,
+        generation: u64,
+        tx: Sender<Msg>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             matcher,
             filter,
@@ -313,7 +357,11 @@ impl Worker {
                 );
                 let keep = f.satisfied(seen);
                 if keep != 0 {
-                    matches = lines.into_iter().filter(|(m, _)| m & keep != 0).flat_map(|(_, o)| o).collect();
+                    matches = lines
+                        .into_iter()
+                        .filter(|(m, _)| m & keep != 0)
+                        .flat_map(|(_, o)| o)
+                        .collect();
                     matches.truncate(MAX_PER_FILE);
                 } else {
                     truncated = false;
@@ -330,10 +378,25 @@ impl Worker {
         let rel = path.strip_prefix(&s.root).unwrap_or(path).to_path_buf();
         let repo = match mem {
             Some((_, repo)) => repo.clone(),
-            None => repo_of(path.parent().unwrap_or(&s.root), &mut self.repos, &self.fallback),
+            None => repo_of(
+                path.parent().unwrap_or(&s.root),
+                &mut self.repos,
+                &self.fallback,
+            ),
         };
-        let file = FileResult { rel, repo, matches, truncated };
-        self.s.tx.send(Msg::File { generation: self.s.generation, file }).is_ok()
+        let file = FileResult {
+            rel,
+            repo,
+            matches,
+            truncated,
+        };
+        self.s
+            .tx
+            .send(Msg::File {
+                generation: self.s.generation,
+                file,
+            })
+            .is_ok()
     }
 }
 
@@ -349,7 +412,14 @@ pub fn spawn(
 ) {
     std::thread::spawn(move || {
         let start = Instant::now();
-        let wb = walk_builder(&params.root, params.hidden, params.no_ignore, params.max_filesize, types, params.skip.as_ref());
+        let wb = walk_builder(
+            &params.root,
+            params.hidden,
+            params.no_ignore,
+            params.max_filesize,
+            types,
+            params.skip.as_ref(),
+        );
         let shared = Shared::new(&params, matcher, filter, generation, tx, cancel);
         wb.build_parallel().run(|| {
             let mut worker = Worker::new(&shared);
@@ -357,11 +427,17 @@ pub fn spawn(
                 if worker.s.stopped() {
                     return WalkState::Quit;
                 }
-                let Ok(entry) = entry else { return WalkState::Continue };
+                let Ok(entry) = entry else {
+                    return WalkState::Continue;
+                };
                 if !entry.file_type().is_some_and(|t| t.is_file()) {
                     return WalkState::Continue;
                 }
-                if worker.file(entry.path(), None) { WalkState::Continue } else { WalkState::Quit }
+                if worker.file(entry.path(), None) {
+                    WalkState::Continue
+                } else {
+                    WalkState::Quit
+                }
             })
         });
         shared.finish(start);
@@ -380,7 +456,9 @@ pub fn spawn_list(
 ) {
     let shared = Shared::new(&params, matcher, None, generation, tx, cancel);
     spawn_each(shared, files.len(), move |worker, i| {
-        let Some(rel) = files.get(i) else { return Step::End };
+        let Some(rel) = files.get(i) else {
+            return Step::End;
+        };
         let path = worker.s.root.join(rel);
         Step::from(worker.file(&path, None))
     });
@@ -398,7 +476,9 @@ pub fn spawn_memory(
 ) {
     let shared = Shared::new(&params, matcher, filter, generation, tx, cancel);
     spawn_each(shared, files.len(), move |worker, i| {
-        let Some(f) = files.get(i) else { return Step::End };
+        let Some(f) = files.get(i) else {
+            return Step::End;
+        };
         Step::from(worker.file(&f.path, Some((&f.bytes, &f.repo))))
     });
 }
@@ -462,7 +542,10 @@ where
 {
     std::thread::spawn(move || {
         let start = Instant::now();
-        let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).min(n).max(1);
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |t| t.get())
+            .min(n)
+            .max(1);
         let next = AtomicUsize::new(0);
         let aborted = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -491,7 +574,11 @@ where
 
 /// Nearest ancestor of `dir` (inclusive) containing `.git`, else `fallback`.
 /// Every directory visited is cached, so each is checked at most once per worker.
-pub fn repo_of(dir: &Path, cache: &mut HashMap<PathBuf, Arc<Path>>, fallback: &Arc<Path>) -> Arc<Path> {
+pub fn repo_of(
+    dir: &Path,
+    cache: &mut HashMap<PathBuf, Arc<Path>>,
+    fallback: &Arc<Path>,
+) -> Arc<Path> {
     let mut visited = Vec::new();
     let mut found = None;
     let mut cur = Some(dir);
@@ -613,7 +700,13 @@ mod tests {
         out
     }
 
-    fn run_in(root: &std::path::Path, q: &str, mode: Mode, types: &[String], scope: Scope) -> Vec<FileResult> {
+    fn run_in(
+        root: &std::path::Path,
+        q: &str,
+        mode: Mode,
+        types: &[String],
+        scope: Scope,
+    ) -> Vec<FileResult> {
         let (matcher, filter) = crate::expr::compile(q, mode, Case::Smart, scope).unwrap();
         let (tx, rx) = mpsc::channel();
         spawn(
@@ -635,11 +728,24 @@ mod tests {
         std::fs::write(dir.join("b.dat"), "foo").unwrap();
         std::fs::write(dir.join("C.PNG"), "foo").unwrap();
         let (tx, rx) = mpsc::channel();
-        let (matcher, _) = crate::expr::compile("foo", Mode::Literal, Case::Smart, Scope::Line).unwrap();
+        let (matcher, _) =
+            crate::expr::compile("foo", Mode::Literal, Case::Smart, Scope::Line).unwrap();
         let types = build_types(&[], &CustomTypes::new()).unwrap();
-        spawn(params(&dir, &["dat", ".png"]), matcher, None, types, 1, tx, Arc::new(AtomicBool::new(false)));
+        spawn(
+            params(&dir, &["dat", ".png"]),
+            matcher,
+            None,
+            types,
+            1,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
         let names: Vec<_> = collect(rx).into_iter().map(|f| f.rel).collect();
-        assert_eq!(names, vec![PathBuf::from("a.txt")], "case-insensitive, with or without the dot");
+        assert_eq!(
+            names,
+            vec![PathBuf::from("a.txt")],
+            "case-insensitive, with or without the dot"
+        );
         assert!(build_skip(&dir, &[]).unwrap().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -651,9 +757,17 @@ mod tests {
             std::fs::write(dir.join(name), "foobar").unwrap();
         }
         let (tx, rx) = mpsc::channel();
-        let (matcher, _) = crate::expr::compile("foob", Mode::Literal, Case::Smart, Scope::Line).unwrap();
+        let (matcher, _) =
+            crate::expr::compile("foob", Mode::Literal, Case::Smart, Scope::Line).unwrap();
         let files = Arc::new(vec![PathBuf::from("a.txt"), PathBuf::from("c.txt")]);
-        spawn_list(params(&dir, &[]), matcher, files, 1, tx, Arc::new(AtomicBool::new(false)));
+        spawn_list(
+            params(&dir, &[]),
+            matcher,
+            files,
+            1,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
         let res = collect(rx);
         let names: Vec<_> = res.iter().map(|f| f.rel.clone()).collect();
         assert_eq!(names, vec![PathBuf::from("a.txt"), PathBuf::from("c.txt")]);
@@ -678,7 +792,13 @@ mod tests {
                     Some(false) => return FeedItem::End,
                     Some(true) => return FeedItem::Aborted,
                     None if stopped() => return FeedItem::End,
-                    None => g = self.cv.wait_timeout(g, Duration::from_millis(20)).unwrap().0,
+                    None => {
+                        g = self
+                            .cv
+                            .wait_timeout(g, Duration::from_millis(20))
+                            .unwrap()
+                            .0
+                    }
                 }
             }
         }
@@ -686,15 +806,31 @@ mod tests {
 
     fn feed_run(abort: bool) -> (Vec<String>, bool) {
         let root = std::env::temp_dir();
-        let feed = Arc::new(SlowFeed { files: std::sync::Mutex::new((Vec::new(), None)), cv: std::sync::Condvar::new() });
+        let feed = Arc::new(SlowFeed {
+            files: std::sync::Mutex::new((Vec::new(), None)),
+            cv: std::sync::Condvar::new(),
+        });
         let (tx, rx) = mpsc::channel();
-        let (matcher, _) = crate::expr::compile("foo", Mode::Literal, Case::Smart, Scope::Line).unwrap();
-        spawn_feed(params(&root, &[]), matcher, None, feed.clone(), 1, tx, Arc::new(AtomicBool::new(false)));
+        let (matcher, _) =
+            crate::expr::compile("foo", Mode::Literal, Case::Smart, Scope::Line).unwrap();
+        spawn_feed(
+            params(&root, &[]),
+            matcher,
+            None,
+            feed.clone(),
+            1,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
         for (name, text) in [("a.cs", "foo"), ("b.cs", "bar"), ("c.cs", "foo foo")] {
             std::thread::sleep(Duration::from_millis(30));
             let path: Arc<Path> = Arc::from(root.join(name).as_path());
             let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
-            feed.files.lock().unwrap().0.push(MemFile { path, bytes, repo: Arc::from(root.as_path()) });
+            feed.files.lock().unwrap().0.push(MemFile {
+                path,
+                bytes,
+                repo: Arc::from(root.as_path()),
+            });
             feed.cv.notify_all();
         }
         feed.files.lock().unwrap().1 = Some(abort);
@@ -716,7 +852,10 @@ mod tests {
 
     #[test]
     fn feed_search_follows_files_as_they_arrive() {
-        assert_eq!(feed_run(false), (vec!["a.cs".to_string(), "c.cs".to_string()], true));
+        assert_eq!(
+            feed_run(false),
+            (vec!["a.cs".to_string(), "c.cs".to_string()], true)
+        );
         let (_, done) = feed_run(true);
         assert!(!done, "an aborted feed never reports the search as done");
     }
@@ -724,17 +863,33 @@ mod tests {
     #[test]
     fn expressions_apply_to_lines_or_files() {
         let dir = temp_dir("expr");
-        std::fs::write(dir.join("both_lines.cs"), "IFoo x;
+        std::fs::write(
+            dir.join("both_lines.cs"),
+            "IFoo x;
 Bar y;
-").unwrap();
-        std::fs::write(dir.join("one_line.cs"), "IFoo x = new Bar();
-").unwrap();
-        std::fs::write(dir.join("disposed.cs"), "IFoo x;
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("one_line.cs"),
+            "IFoo x = new Bar();
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("disposed.cs"),
+            "IFoo x;
 Bar y;
 x.Dispose();
-").unwrap();
-        std::fs::write(dir.join("foo_only.cs"), "IFoo z;
-").unwrap();
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("foo_only.cs"),
+            "IFoo z;
+",
+        )
+        .unwrap();
         let names = |scope, q: &str| {
             let mut v: Vec<(String, usize)> = run_in(&dir, q, Mode::Literal, &[], scope)
                 .into_iter()
@@ -743,14 +898,24 @@ x.Dispose();
             v.sort();
             v
         };
-        let s = |v: &[(&str, usize)]| v.iter().map(|(a, b)| (a.to_string(), *b)).collect::<Vec<_>>();
+        let s = |v: &[(&str, usize)]| {
+            v.iter()
+                .map(|(a, b)| (a.to_string(), *b))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(names(Scope::Line, "IFoo AND Bar"), s(&[("one_line.cs", 2)]));
         assert_eq!(
             names(Scope::File, "IFoo AND Bar"),
             s(&[("both_lines.cs", 2), ("disposed.cs", 2), ("one_line.cs", 2)])
         );
-        assert_eq!(names(Scope::File, "IFoo AND NOT Dispose"), s(&[("both_lines.cs", 1), ("foo_only.cs", 1), ("one_line.cs", 1)]));
-        assert_eq!(names(Scope::Line, "Bar OR Dispose"), s(&[("both_lines.cs", 1), ("disposed.cs", 2), ("one_line.cs", 1)]));
+        assert_eq!(
+            names(Scope::File, "IFoo AND NOT Dispose"),
+            s(&[("both_lines.cs", 1), ("foo_only.cs", 1), ("one_line.cs", 1)])
+        );
+        assert_eq!(
+            names(Scope::Line, "Bar OR Dispose"),
+            s(&[("both_lines.cs", 1), ("disposed.cs", 2), ("one_line.cs", 1)])
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -783,7 +948,10 @@ x.Dispose();
         assert_eq!(occ.len(), 2);
         assert_eq!((occ[0].col, occ[0].start, occ[0].nth), (1, 0, Some(0)));
         assert_eq!((occ[1].col, occ[1].start, occ[1].nth), (5, 4, Some(1)));
-        assert!(Arc::ptr_eq(&occ[0].text, &occ[1].text), "line text is shared");
+        assert!(
+            Arc::ptr_eq(&occ[0].text, &occ[1].text),
+            "line text is shared"
+        );
     }
 
     #[test]
@@ -802,7 +970,10 @@ x.Dispose();
         let res = run(&dir, "foo", Mode::Literal, &[]);
         let exact = res.iter().find(|f| f.rel.ends_with("exact.txt")).unwrap();
         let many = res.iter().find(|f| f.rel.ends_with("many.txt")).unwrap();
-        assert_eq!((exact.matches.len(), exact.truncated), (MAX_PER_FILE, false));
+        assert_eq!(
+            (exact.matches.len(), exact.truncated),
+            (MAX_PER_FILE, false)
+        );
         assert_eq!((many.matches.len(), many.truncated), (MAX_PER_FILE, true));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -820,7 +991,13 @@ x.Dispose();
         std::fs::write(dir.join("beta/nested/n.cs"), "foo").unwrap();
         std::fs::write(dir.join("loose/l.cs"), "foo").unwrap();
         let res = run(&dir, "foo", Mode::Literal, &[]);
-        let repo = |name: &str| res.iter().find(|f| f.rel.ends_with(name)).unwrap().repo.to_path_buf();
+        let repo = |name: &str| {
+            res.iter()
+                .find(|f| f.rel.ends_with(name))
+                .unwrap()
+                .repo
+                .to_path_buf()
+        };
         assert_eq!(repo("a.cs"), dir.join("alpha"));
         assert_eq!(repo("b.cs"), dir.join("beta"));
         assert_eq!(repo("n.cs"), dir.join("beta/nested"));
@@ -837,7 +1014,10 @@ x.Dispose();
         assert!(build_types(&["nope-not-a-type".into()], &none).is_err());
         assert!(type_definitions(&none).iter().any(|(n, _)| n == "cs"));
         let bad = CustomTypes::from([("x".to_string(), vec!["a{".to_string()])]);
-        assert!(build_types(&["x".into()], &bad).is_err(), "invalid custom glob");
+        assert!(
+            build_types(&["x".into()], &bad).is_err(),
+            "invalid custom glob"
+        );
     }
 
     #[test]
@@ -851,7 +1031,15 @@ x.Dispose();
             let (tx, rx) = mpsc::channel();
             let params = params(&dir, &[]);
             let m = build_matcher("Grid", Mode::Literal, Case::Smart).unwrap();
-            spawn(params, m, None, build_types(&types, custom).unwrap(), 1, tx, Arc::new(AtomicBool::new(false)));
+            spawn(
+                params,
+                m,
+                None,
+                build_types(&types, custom).unwrap(),
+                1,
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            );
             let mut v: Vec<String> = rx
                 .iter()
                 .map_while(|m| match m {
@@ -864,9 +1052,20 @@ x.Dispose();
         };
         let none = CustomTypes::new();
         assert_eq!(names(&["xaml"], &none), ["App.axaml", "View.xaml"]);
-        let custom = CustomTypes::from([("razor".to_string(), vec!["*.razor".to_string()]), ("xaml".to_string(), vec!["*.xaml".to_string()])]);
-        assert_eq!(names(&["razor", "xaml"], &custom), ["View.xaml", "b.razor"], "custom types add and override");
-        assert!(type_definitions(&custom).iter().any(|(n, g)| n == "razor" && g == "*.razor"));
+        let custom = CustomTypes::from([
+            ("razor".to_string(), vec!["*.razor".to_string()]),
+            ("xaml".to_string(), vec!["*.xaml".to_string()]),
+        ]);
+        assert_eq!(
+            names(&["razor", "xaml"], &custom),
+            ["View.xaml", "b.razor"],
+            "custom types add and override"
+        );
+        assert!(
+            type_definitions(&custom)
+                .iter()
+                .any(|(n, g)| n == "razor" && g == "*.razor")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

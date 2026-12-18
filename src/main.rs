@@ -11,7 +11,8 @@ mod ui;
 use app::App;
 use config::{Config, clean_canonical, git_root};
 use ratatui::crossterm::event::{
-    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event, KeyEventKind,
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+    KeyEventKind,
 };
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::crossterm::{execute, queue};
@@ -33,7 +34,11 @@ Config: ~/.rgg/config.toml (%USERPROFILE%\\.rgg\\config.toml)";
 
 /// e.g. `rgg 0.1.0 (0f2f72b)`; `-dirty` marks a build with uncommitted changes.
 fn version() -> String {
-    format!("rgg {} ({})", env!("CARGO_PKG_VERSION"), env!("RGG_GIT_COMMIT"))
+    format!(
+        "rgg {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("RGG_GIT_COMMIT")
+    )
 }
 
 struct Args {
@@ -43,7 +48,11 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args { path: PathBuf::from("."), types: Vec::new(), regex: false };
+    let mut args = Args {
+        path: PathBuf::from("."),
+        types: Vec::new(),
+        regex: false,
+    };
     let mut path_set = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {

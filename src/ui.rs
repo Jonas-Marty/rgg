@@ -21,12 +21,24 @@ fn pane_border(app: &App) -> Style {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let [main, footer] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
-    let [left, right] =
-        Layout::horizontal([Constraint::Length(app.left_width(main.width)), Constraint::Fill(1)]).areas(main);
-    let [search, status, list] =
-        Layout::vertical([Constraint::Length(3), Constraint::Length(2), Constraint::Min(3)]).areas(left);
-    app.areas = Areas { main, list, preview: right };
+    let [main, footer] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
+    let [left, right] = Layout::horizontal([
+        Constraint::Length(app.left_width(main.width)),
+        Constraint::Fill(1),
+    ])
+    .areas(main);
+    let [search, status, list] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(2),
+        Constraint::Min(3),
+    ])
+    .areas(left);
+    app.areas = Areas {
+        main,
+        list,
+        preview: right,
+    };
 
     draw_search(f, app, search);
     draw_status(f, app, status);
@@ -62,9 +74,13 @@ fn draw_search(f: &mut Frame, app: &App, area: Rect) {
     // Room left on the top border after the corners, " Search " and a gap.
     let max = (area.width as usize).saturating_sub(2 + 8 + 3);
     let root = shorten_left(&root_label(&app.search_root), max);
-    let mut block = Block::bordered().title(" Search ").border_style(Style::default().fg(ACCENT));
+    let mut block = Block::bordered()
+        .title(" Search ")
+        .border_style(Style::default().fg(ACCENT));
     if !root.is_empty() {
-        block = block.title(Line::from(Span::styled(format!(" {root} "), Style::default().fg(DIM))).right_aligned());
+        block = block.title(
+            Line::from(Span::styled(format!(" {root} "), Style::default().fg(DIM))).right_aligned(),
+        );
     }
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -79,58 +95,97 @@ fn draw_search(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let count =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let counts = format!(
         " {} · {} · ",
         count(app.files.len(), "file", "files"),
         count(app.total_matches, "match", "matches")
     );
     let line1 = if let Some(msg) = &app.message {
-        Line::from(Span::styled(format!(" {msg}"), Style::default().fg(Color::Yellow)))
+        Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default().fg(Color::Yellow),
+        ))
     } else {
         match &app.status {
             Status::Idle => Line::from(Span::styled(
                 format!(" type at least {} characters", app.cfg.min_query_len),
                 Style::default().fg(DIM),
             )),
-            Status::Searching => Line::from(vec![Span::raw(counts), Span::styled("searching…", Style::default().fg(Color::Yellow))]),
-            Status::Done { elapsed, limit_reached } => {
+            Status::Searching => Line::from(vec![
+                Span::raw(counts),
+                Span::styled("searching…", Style::default().fg(Color::Yellow)),
+            ]),
+            Status::Done {
+                elapsed,
+                limit_reached,
+            } => {
                 let mut spans = vec![
                     Span::raw(counts),
-                    Span::styled(format!("done {:.3}s", elapsed.as_secs_f64()), Style::default().fg(Color::Green)),
+                    Span::styled(
+                        format!("done {:.3}s", elapsed.as_secs_f64()),
+                        Style::default().fg(Color::Green),
+                    ),
                 ];
                 if *limit_reached {
-                    spans.push(Span::styled(" · file limit reached", Style::default().fg(Color::Yellow)));
+                    spans.push(Span::styled(
+                        " · file limit reached",
+                        Style::default().fg(Color::Yellow),
+                    ));
                 }
                 if app.narrowed {
-                    spans.push(Span::styled(" · within previous results", Style::default().fg(DIM)));
+                    spans.push(Span::styled(
+                        " · within previous results",
+                        Style::default().fg(DIM),
+                    ));
                 }
                 Line::from(spans)
             }
-            Status::Error(e) => Line::from(Span::styled(format!(" {e}"), Style::default().fg(Color::Red))),
+            Status::Error(e) => Line::from(Span::styled(
+                format!(" {e}"),
+                Style::default().fg(Color::Red),
+            )),
         }
     };
     let mut line1 = line1;
     if app.truncated_files > 0 && app.message.is_none() && !matches!(app.status, Status::Error(_)) {
         line1.spans.push(Span::styled(
-            format!(" · {} truncated (>{} per file)", app.truncated_files, MAX_PER_FILE),
+            format!(
+                " · {} truncated (>{} per file)",
+                app.truncated_files, MAX_PER_FILE
+            ),
             Style::default().fg(Color::Yellow),
         ));
     }
 
     let mark = if app.folder_saved { "●" } else { "" };
     let tag = |s: String, folder: bool| {
-        Span::styled(format!("[{s}]{}", if folder { mark } else { "" }), Style::default().fg(ACCENT))
+        Span::styled(
+            format!("[{s}]{}", if folder { mark } else { "" }),
+            Style::default().fg(ACCENT),
+        )
     };
     let mut tags = vec![Span::raw(" ")];
-    tags.push(tag(if app.folder.mode == Mode::Regex { "regex" } else { "literal" }.into(), true));
+    tags.push(tag(
+        if app.folder.mode == Mode::Regex {
+            "regex"
+        } else {
+            "literal"
+        }
+        .into(),
+        true,
+    ));
     // Mode, case and expression describe the query: first, since the line may be cut on narrow panes.
     tags.push(Span::raw(" "));
     tags.push(match app.cfg.case {
         // Shows which way smart case went for the current text; highlighted once it is exact.
-        Case::Smart if app.exact_case().is_some() => {
-            Span::styled("[smart: Aa]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        }
+        Case::Smart if app.exact_case().is_some() => Span::styled(
+            "[smart: Aa]",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
         Case::Smart => tag("smart: aa".into(), false),
         Case::Sensitive => tag("case-sensitive".into(), false),
         Case::Insensitive => tag("ignore-case".into(), false),
@@ -143,14 +198,20 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     if let Some(state) = app.cache_state() {
         tags.push(Span::raw(" "));
         tags.push(match state {
-            cache::State::Loading { files, .. } => tag(format!("{} RAM {}", spinner(), short_count(files)), false),
+            cache::State::Loading { files, .. } => {
+                tag(format!("{} RAM {}", spinner(), short_count(files)), false)
+            }
             cache::State::Ready { .. } => tag("RAM".into(), false),
             cache::State::TooBig => Span::styled("[RAM off]", Style::default().fg(DIM)),
         });
     }
     tags.push(Span::raw(" "));
     tags.push(tag(
-        if app.folder.types.is_empty() { "all types".into() } else { app.folder.types.join(", ") },
+        if app.folder.types.is_empty() {
+            "all types".into()
+        } else {
+            app.folder.types.join(", ")
+        },
         true,
     ));
     if app.folder.hidden {
@@ -167,13 +228,19 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 /// One-character spinner, advancing every 100 ms.
 fn spinner() -> char {
     const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
     FRAMES[(ms / 100 % FRAMES.len() as u128) as usize]
 }
 
 /// `950`, `12k`: short enough for a tag.
 fn short_count(n: usize) -> String {
-    if n < 1000 { n.to_string() } else { format!("{}k", n / 1000) }
+    if n < 1000 {
+        n.to_string()
+    } else {
+        format!("{}k", n / 1000)
+    }
 }
 
 /// Shortens from the left so the end (file name) stays visible.
@@ -194,7 +261,9 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
         ListMode::File => " Files ",
         ListMode::Match => " Matches ",
     };
-    let block = Block::bordered().title(title).border_style(pane_border(app));
+    let block = Block::bordered()
+        .title(title)
+        .border_style(pane_border(app));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let h = inner.height as usize;
@@ -224,11 +293,16 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
             RowRef::Item(fi, mi) => (fi, mi),
             RowRef::Header(fi) => {
                 let Some(file) = app.files.get(fi) else { break };
-                let label = format!("─ {} ", shorten_left(&app.repo_label(&file.repo), w.saturating_sub(4)));
+                let label = format!(
+                    "─ {} ",
+                    shorten_left(&app.repo_label(&file.repo), w.saturating_sub(4))
+                );
                 let fill = "─".repeat(w.saturating_sub(label.chars().count()));
                 lines.push(Line::from(Span::styled(
                     format!("{label}{fill}"),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
                 )));
                 continue;
             }
@@ -257,7 +331,10 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                 let Some(m) = file.matches.get(mi) else { break };
                 let loc_max = (w.saturating_sub(2) * 55 / 100).max(8);
                 let suffix = format!(":{}:{}", m.line, m.col);
-                let loc = format!("{}{suffix}", shorten_left(&path, loc_max.saturating_sub(suffix.len())));
+                let loc = format!(
+                    "{}{suffix}",
+                    shorten_left(&path, loc_max.saturating_sub(suffix.len()))
+                );
                 spans.push(Span::styled(loc, base.fg(ACCENT)));
                 spans.push(Span::styled("  ", base));
                 let ranges: Vec<(usize, usize, Style)> = m
@@ -265,7 +342,17 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                     .ranges
                     .iter()
                     .enumerate()
-                    .map(|(k, &(s, e))| (s, e, if m.nth == Some(k) { current_style() } else { match_style() }))
+                    .map(|(k, &(s, e))| {
+                        (
+                            s,
+                            e,
+                            if m.nth == Some(k) {
+                                current_style()
+                            } else {
+                                match_style()
+                            },
+                        )
+                    })
                     .collect();
                 let text_spans = compose(&m.text.text, &[(base, 0..m.text.text.len())], &ranges);
                 spans.extend(text_spans);
@@ -285,13 +372,20 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
     app.sync_preview(inner_h, area.width.saturating_sub(2) as usize);
     let mut block = Block::bordered().border_style(pane_border(app));
     let Some((file, m)) = app.selected() else {
-        let hint = Paragraph::new(Line::from(Span::styled(" no file selected", Style::default().fg(DIM))));
+        let hint = Paragraph::new(Line::from(Span::styled(
+            " no file selected",
+            Style::default().fg(DIM),
+        )));
         f.render_widget(hint.block(block.title(" Preview ")), area);
         return;
     };
     let rel = file.rel.to_string_lossy().into_owned();
     let cur_line = (m.line as usize).saturating_sub(1);
-    let match_lines: Vec<usize> = file.matches.iter().map(|o| (o.line as usize).saturating_sub(1)).collect();
+    let match_lines: Vec<usize> = file
+        .matches
+        .iter()
+        .map(|o| (o.line as usize).saturating_sub(1))
+        .collect();
     let current = Some((cur_line, m.start, m.end));
     let right = match app.cfg.list_mode {
         ListMode::File => format!(
@@ -309,14 +403,26 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let (top, sub, wrap, tw) = (app.preview_top, app.preview_sub, app.cfg.wrap, app.preview_text_w);
+    let (top, sub, wrap, tw) = (
+        app.preview_top,
+        app.preview_sub,
+        app.cfg.wrap,
+        app.preview_text_w,
+    );
     let matcher = app.matcher.clone();
-    let Some(preview) = app.preview.as_mut() else { return };
+    let Some(preview) = app.preview.as_mut() else {
+        return;
+    };
     let gw = preview.gutter_digits();
     let h = inner.height as usize;
-    let [gut, body] = Layout::horizontal([Constraint::Length(gw as u16 + 3), Constraint::Min(1)]).areas(inner);
+    let [gut, body] =
+        Layout::horizontal([Constraint::Length(gw as u16 + 3), Constraint::Min(1)]).areas(inner);
     let gutter_style = |i: usize| {
-        if i == cur_line { Style::default().fg(Color::Yellow) } else { Style::default().fg(DIM) }
+        if i == cur_line {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().fg(DIM)
+        }
     };
     // Each source line takes at least one row, so `h` lines always fill the view.
     let text = preview.render(top, h, matcher.as_ref(), current);
@@ -329,10 +435,18 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
     for (k, line) in text.into_iter().enumerate() {
         let i = top + k;
         bottom = i + 1;
-        let pieces = if wrap { wrap_line(line, tw) } else { vec![line] };
+        let pieces = if wrap {
+            wrap_line(line, tw)
+        } else {
+            vec![line]
+        };
         let skip = if k == 0 && wrap { sub } else { 0 };
         for (r, piece) in pieces.into_iter().enumerate().skip(skip) {
-            let num = if r == 0 { format!("{:>gw$} │ ", i + 1) } else { format!("{:>gw$} ┆ ", "") };
+            let num = if r == 0 {
+                format!("{:>gw$} │ ", i + 1)
+            } else {
+                format!("{:>gw$} ┆ ", "")
+            };
             nums.push(Line::from(Span::styled(num, gutter_style(i))));
             rows.push(piece);
             if rows.len() == h {
@@ -350,8 +464,15 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
         // Scroll horizontally when the current match is beyond the visible width.
         let col = preview.display_col(cur_line, current.map_or(0, |c| c.1));
         let bw = body.width as usize;
-        let x = if col + 8 > bw { col.saturating_sub(bw / 3) } else { 0 };
-        f.render_widget(Paragraph::new(rows).scroll((0, x.min(u16::MAX as usize) as u16)), body);
+        let x = if col + 8 > bw {
+            col.saturating_sub(bw / 3)
+        } else {
+            0
+        };
+        f.render_widget(
+            Paragraph::new(rows).scroll((0, x.min(u16::MAX as usize) as u16)),
+            body,
+        );
     }
     draw_scrollbar(f, area, total, top..bottom, &match_lines, cur_line);
 }
@@ -366,7 +487,14 @@ pub fn scrollbar_row(line: usize, total: usize, h: usize) -> usize {
 
 /// Scrollbar on the preview's right border: a thumb for the visible lines, a marker for every
 /// match (the current one brighter), and the visible line range on the bottom border.
-fn draw_scrollbar(f: &mut Frame, area: Rect, total: usize, visible: std::ops::Range<usize>, matches: &[usize], cur: usize) {
+fn draw_scrollbar(
+    f: &mut Frame,
+    area: Rect,
+    total: usize,
+    visible: std::ops::Range<usize>,
+    matches: &[usize],
+    cur: usize,
+) {
     if area.width < 3 || area.height < 3 || total == 0 {
         return;
     }
@@ -376,7 +504,9 @@ fn draw_scrollbar(f: &mut Frame, area: Rect, total: usize, visible: std::ops::Ra
     let y1 = y1.div_ceil(total).clamp(y0 + 1, h);
     let buf = f.buffer_mut();
     for r in y0..y1 {
-        buf[(x, area.y + 1 + r as u16)].set_symbol("┃").set_style(Style::default().fg(THUMB));
+        buf[(x, area.y + 1 + r as u16)]
+            .set_symbol("┃")
+            .set_style(Style::default().fg(THUMB));
     }
     let mut cur_row = None;
     for &l in matches {
@@ -384,15 +514,29 @@ fn draw_scrollbar(f: &mut Frame, area: Rect, total: usize, visible: std::ops::Ra
         if l == cur {
             cur_row = Some(r);
         }
-        buf[(x, area.y + 1 + r as u16)].set_symbol("■").set_style(Style::default().fg(MARK));
+        buf[(x, area.y + 1 + r as u16)]
+            .set_symbol("■")
+            .set_style(Style::default().fg(MARK));
     }
     if let Some(r) = cur_row {
-        buf[(x, area.y + 1 + r as u16)].set_symbol("■").set_style(Style::default().fg(CURRENT_BG));
+        buf[(x, area.y + 1 + r as u16)]
+            .set_symbol("■")
+            .set_style(Style::default().fg(CURRENT_BG));
     }
-    let pos = format!(" {}–{}/{} ", visible.start + 1, visible.end.max(visible.start + 1), total);
+    let pos = format!(
+        " {}–{}/{} ",
+        visible.start + 1,
+        visible.end.max(visible.start + 1),
+        total
+    );
     let w = pos.chars().count() as u16;
     if w + 4 < area.width {
-        buf.set_string(area.right() - 2 - w, area.bottom() - 1, pos, Style::default().fg(DIM));
+        buf.set_string(
+            area.right() - 2 - w,
+            area.bottom() - 1,
+            pos,
+            Style::default().fg(DIM),
+        );
     }
 }
 
@@ -402,20 +546,35 @@ fn draw_no_match(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let dim = Style::default().fg(DIM);
-    let mut lines = vec![Line::from(Span::styled("No matches.", Style::default().add_modifier(Modifier::BOLD)))];
+    let mut lines = vec![Line::from(Span::styled(
+        "No matches.",
+        Style::default().add_modifier(Modifier::BOLD),
+    ))];
     if let Some(why) = app.exact_case() {
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
             match why {
-                Some(c) => format!("Smart case: \"{c}\" is upper case, so case must match exactly."),
+                Some(c) => {
+                    format!("Smart case: \"{c}\" is upper case, so case must match exactly.")
+                }
                 None => "Case-sensitive: case must match exactly.".into(),
             },
             dim,
         )));
         match app.ignore_case_hits {
-            Some(0) => lines.push(Line::from(Span::styled("No matches ignoring case either.", dim))),
+            Some(0) => lines.push(Line::from(Span::styled(
+                "No matches ignoring case either.",
+                dim,
+            ))),
             Some(n) => lines.push(Line::from(Span::styled(
-                format!("{n} {} ignoring case.", if n == 1 { "file matches" } else { "files match" }),
+                format!(
+                    "{n} {} ignoring case.",
+                    if n == 1 {
+                        "file matches"
+                    } else {
+                        "files match"
+                    }
+                ),
                 Style::default().fg(Color::Yellow),
             ))),
             None => {}
@@ -426,7 +585,12 @@ fn draw_no_match(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(": switch case mode", dim),
         ]));
     }
-    let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), y: area.y + 1, height: area.height.saturating_sub(1) };
+    let area = Rect {
+        x: area.x + 1,
+        width: area.width.saturating_sub(2),
+        y: area.y + 1,
+        height: area.height.saturating_sub(1),
+    };
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
 
@@ -457,7 +621,11 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             .unwrap_or(0);
         entries.remove(worst);
     }
-    let text = entries.iter().map(|(s, _)| *s).collect::<Vec<_>>().join(" · ");
+    let text = entries
+        .iter()
+        .map(|(s, _)| *s)
+        .collect::<Vec<_>>()
+        .join(" · ");
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(text, Style::default().fg(ACCENT))).centered()),
         area,
@@ -467,7 +635,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width);
     let h = h.min(area.height);
-    Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
 }
 
 fn popup_block(title: &str) -> Block<'static> {
@@ -477,15 +650,21 @@ fn popup_block(title: &str) -> Block<'static> {
 }
 
 fn draw_types(f: &mut Frame, app: &mut App) {
-    let Popup::Types(p) = &mut app.popup else { return };
+    let Popup::Types(p) = &mut app.popup else {
+        return;
+    };
     let area = centered(f.area(), 64, 22);
     f.render_widget(Clear, area);
     let block = popup_block("File types")
         .title(Line::from(format!(" {} selected ", p.selected.len())).right_aligned());
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let [filter, list, hint] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    let [filter, list, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
     f.render_widget(Paragraph::new(format!("Filter: {}", p.filter)), filter);
     f.set_cursor_position((filter.x + 8 + p.filter.chars().count() as u16, filter.y));
 
@@ -515,7 +694,11 @@ fn draw_types(f: &mut Frame, app: &mut App) {
                 globs
             );
             let text: String = text.chars().take(w).collect();
-            let mut style = if on { Style::default().fg(Color::Green) } else { Style::default() };
+            let mut style = if on {
+                Style::default().fg(Color::Green)
+            } else {
+                Style::default()
+            };
             if cursor {
                 style = style.bg(SEL_BG).add_modifier(Modifier::BOLD);
             }
@@ -527,7 +710,10 @@ fn draw_types(f: &mut Frame, app: &mut App) {
         let k = visible.len();
         if k >= p.offset && k < p.offset + h {
             let cursor = k == p.cursor;
-            let text = format!("{}+ new type {name:<8} {glob}   Space add · Enter add and ok", if cursor { "▶ " } else { "  " });
+            let text = format!(
+                "{}+ new type {name:<8} {glob}   Space add · Enter add and ok",
+                if cursor { "▶ " } else { "  " }
+            );
             let text: String = text.chars().take(w).collect();
             let mut style = Style::default().fg(Color::Yellow);
             if cursor {
@@ -547,7 +733,9 @@ fn draw_types(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_settings(f: &mut Frame, app: &App) {
-    let Popup::Settings(s) = &app.popup else { return };
+    let Popup::Settings(s) = &app.popup else {
+        return;
+    };
     let area = centered(f.area(), 66, SETTINGS.len() as u16 + 4);
     f.render_widget(Clear, area);
     let block = popup_block("Settings");
@@ -560,15 +748,29 @@ fn draw_settings(f: &mut Frame, app: &App) {
         .enumerate()
         .map(|(i, label)| {
             let cursor = i == s.cursor;
-            let folder = if FOLDER_SETTINGS.contains(&i) && app.folder_saved { "●" } else { " " };
+            let folder = if FOLDER_SETTINGS.contains(&i) && app.folder_saved {
+                "●"
+            } else {
+                " "
+            };
             let value = match (&s.editing, cursor) {
                 (Some(buf), true) => format!("{buf}█"),
                 _ if VALUE_SETTINGS.contains(&i) => app.setting_value(i),
                 _ => format!("‹ {} ›", app.setting_value(i)),
             };
-            let text = format!("{}{:<22}{} {}", if cursor { "▶ " } else { "  " }, label, folder, value);
+            let text = format!(
+                "{}{:<22}{} {}",
+                if cursor { "▶ " } else { "  " },
+                label,
+                folder,
+                value
+            );
             let text: String = text.chars().take(w).collect();
-            let style = if cursor { Style::default().bg(SEL_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+            let style = if cursor {
+                Style::default().bg(SEL_BG).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
             Line::from(Span::styled(text, style))
         })
         .collect();
@@ -578,7 +780,10 @@ fn draw_settings(f: &mut Frame, app: &App) {
     } else {
         "↑↓ move · ←→ change · Enter edit · ● = saved for this folder · Esc close"
     };
-    f.render_widget(Paragraph::new(Span::styled(hint_text, Style::default().fg(DIM))), hint);
+    f.render_widget(
+        Paragraph::new(Span::styled(hint_text, Style::default().fg(DIM))),
+        hint,
+    );
 }
 
 fn draw_help(f: &mut Frame) {
@@ -627,7 +832,10 @@ fn draw_help(f: &mut Frame) {
         })
         .collect();
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(" press any key to close", Style::default().fg(DIM))));
+    lines.push(Line::from(Span::styled(
+        " press any key to close",
+        Style::default().fg(DIM),
+    )));
     f.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -645,10 +853,24 @@ mod tests {
         for repo in ["api", "web"] {
             std::fs::create_dir_all(dir.join(repo).join(".git")).unwrap();
             std::fs::create_dir_all(dir.join(repo).join("src").join("deep")).unwrap();
-            std::fs::write(dir.join(repo).join("src").join("deep").join("x.cs"), "foo\n").unwrap();
+            std::fs::write(
+                dir.join(repo).join("src").join("deep").join("x.cs"),
+                "foo\n",
+            )
+            .unwrap();
         }
-        let store = Store { path: None, writable: true };
-        let mut app = App::new(Config::default(), store, dir.clone(), dir.clone(), vec![], false);
+        let store = Store {
+            path: None,
+            writable: true,
+        };
+        let mut app = App::new(
+            Config::default(),
+            store,
+            dir.clone(),
+            dir.clone(),
+            vec![],
+            false,
+        );
         app.query = "foo".into();
         app.cursor = 3;
         app.start_search();
@@ -662,8 +884,14 @@ mod tests {
         assert!(s.contains("─ web ─"));
         let deep = std::path::Path::new("src").join("deep").join("x.cs");
         let deep = deep.to_string_lossy();
-        assert!(s.contains(&format!("  {deep}")), "paths are relative to the repository");
-        assert!(!s.contains(&format!("▶ api{}", std::path::MAIN_SEPARATOR)), "no repo prefix in rows");
+        assert!(
+            s.contains(&format!("  {deep}")),
+            "paths are relative to the repository"
+        );
+        assert!(
+            !s.contains(&format!("▶ api{}", std::path::MAIN_SEPARATOR)),
+            "no repo prefix in rows"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -671,8 +899,18 @@ mod tests {
     fn explains_empty_results_caused_by_smart_case() {
         let dir = crate::search::temp_dir("ui-case");
         std::fs::write(dir.join("a.cs"), "var orderservice = 1;\n").unwrap();
-        let store = Store { path: None, writable: true };
-        let mut app = App::new(Config::default(), store, dir.clone(), dir.clone(), vec!["cs".into()], false);
+        let store = Store {
+            path: None,
+            writable: true,
+        };
+        let mut app = App::new(
+            Config::default(),
+            store,
+            dir.clone(),
+            dir.clone(),
+            vec!["cs".into()],
+            false,
+        );
         app.ensure_cache();
         let start = std::time::Instant::now();
         while !app.cache_ready() {
@@ -704,7 +942,10 @@ mod tests {
         app.on_key(alt_c);
         run(&mut app);
         let s = screen(&mut app);
-        assert!(s.contains("[ignore-case]") && s.contains("a.cs"), "first step away from smart: ignore case");
+        assert!(
+            s.contains("[ignore-case]") && s.contains("a.cs"),
+            "first step away from smart: ignore case"
+        );
         app.on_key(alt_c);
         run(&mut app);
         assert!(screen(&mut app).contains("Case-sensitive: case must match exactly."));
@@ -721,7 +962,11 @@ mod tests {
         t.draw(|f| super::draw(f, app)).unwrap();
         let buf = t.backend().buffer().clone();
         (0..buf.area.height)
-            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -730,11 +975,25 @@ mod tests {
     fn renders_results_and_preview() {
         let dir = std::env::temp_dir().join(format!("rgg-ui-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src").join("main.cs"), "using System;\n\nclass Foo\n{\n    void Run() { var foo = 1; }\n}\n").unwrap();
+        std::fs::write(
+            dir.join("src").join("main.cs"),
+            "using System;\n\nclass Foo\n{\n    void Run() { var foo = 1; }\n}\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("notes.md"), "nothing here\nfoo bar\n").unwrap();
 
-        let store = Store { path: None, writable: true };
-        let mut app = App::new(Config::default(), store, dir.clone(), dir.clone(), vec![], false);
+        let store = Store {
+            path: None,
+            writable: true,
+        };
+        let mut app = App::new(
+            Config::default(),
+            store,
+            dir.clone(),
+            dir.clone(),
+            vec![],
+            false,
+        );
         app.query = "foo".into();
         app.cursor = 3;
         app.start_search();
@@ -748,10 +1007,16 @@ mod tests {
         println!("{s}");
         assert!(s.contains("2 files · 3 matches"), "status line");
         let name = dir.file_name().unwrap().to_string_lossy();
-        assert!(s.lines().next().unwrap().contains(&format!("{name} ┐")), "search root in search box title");
+        assert!(
+            s.lines().next().unwrap().contains(&format!("{name} ┐")),
+            "search root in search box title"
+        );
         assert!(s.contains("notes.md"));
         assert!(s.contains("main.cs"));
-        assert!(s.contains("match 1/1"), "preview title for first file (notes.md)");
+        assert!(
+            s.contains("match 1/1"),
+            "preview title for first file (notes.md)"
+        );
         assert!(s.contains("foo bar"), "preview content");
 
         app.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
@@ -766,13 +1031,34 @@ mod tests {
     fn preview_scrollbar_marks_matches() {
         let dir = std::env::temp_dir().join(format!("rgg-ui-sb-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let text: String = (1..=100).map(|i| if i == 10 || i == 90 { "needle
-".to_string() } else { format!("line {i}
-") }).collect();
+        let text: String = (1..=100)
+            .map(|i| {
+                if i == 10 || i == 90 {
+                    "needle
+"
+                    .to_string()
+                } else {
+                    format!(
+                        "line {i}
+"
+                    )
+                }
+            })
+            .collect();
         std::fs::write(dir.join("big.txt"), text).unwrap();
 
-        let store = Store { path: None, writable: true };
-        let mut app = App::new(Config::default(), store, dir.clone(), dir.clone(), vec![], false);
+        let store = Store {
+            path: None,
+            writable: true,
+        };
+        let mut app = App::new(
+            Config::default(),
+            store,
+            dir.clone(),
+            dir.clone(),
+            vec![],
+            false,
+        );
         app.query = "needle".into();
         app.cursor = 6;
         app.start_search();
@@ -782,7 +1068,12 @@ mod tests {
         }
         let s = screen(&mut app);
         println!("{s}");
-        let bar: String = s.lines().skip(1).take(17).map(|l| l.chars().last().unwrap()).collect();
+        let bar: String = s
+            .lines()
+            .skip(1)
+            .take(17)
+            .map(|l| l.chars().last().unwrap())
+            .collect();
         assert_eq!(bar.matches('■').count(), 2, "one marker per match: {bar}");
         assert!(bar.contains('┃'), "thumb: {bar}");
         assert!(s.contains("/100 "), "visible range on bottom border");

@@ -80,6 +80,9 @@ mod tests {
             12,
             5,
         );
-        assert_eq!(args, vec!["code", "D:/My Repo", "-g", "D:/My Repo/src/a b.cs:12:5"]);
+        assert_eq!(
+            args,
+            vec!["code", "D:/My Repo", "-g", "D:/My Repo/src/a b.cs:12:5"]
+        );
     }
 }

@@ -24,11 +24,16 @@ pub fn default_path() -> Option<PathBuf> {
 
 /// Entries for `folder`, newest first. A missing or unreadable file yields none.
 pub fn load(path: Option<&Path>, folder: &str) -> Vec<Entry> {
-    path.map(read).and_then(|mut f| f.folders.remove(folder)).unwrap_or_default()
+    path.map(read)
+        .and_then(|mut f| f.folders.remove(folder))
+        .unwrap_or_default()
 }
 
 fn read(path: &Path) -> File {
-    std::fs::read_to_string(path).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| toml::from_str(&t).ok())
+        .unwrap_or_default()
 }
 
 /// Puts `entry` first in `list`, dropping an older copy and anything beyond `limit`.
@@ -40,7 +45,11 @@ pub fn push(list: &mut Vec<Entry>, entry: Entry, limit: usize) {
 
 /// Changes the stored list of `folder`. The file is re-read first so other
 /// running instances don't lose their entries. Returns the new list.
-pub fn update(path: &Path, folder: &str, change: impl FnOnce(&mut Vec<Entry>)) -> Result<Vec<Entry>, String> {
+pub fn update(
+    path: &Path,
+    folder: &str,
+    change: impl FnOnce(&mut Vec<Entry>),
+) -> Result<Vec<Entry>, String> {
     let mut file = read(path);
     let list = file.folders.entry(folder.to_string()).or_default();
     change(list);
@@ -66,7 +75,10 @@ mod tests {
     use super::*;
 
     fn e(q: &str) -> Entry {
-        Entry { query: q.into(), regex: false }
+        Entry {
+            query: q.into(),
+            regex: false,
+        }
     }
 
     #[test]
@@ -76,7 +88,14 @@ mod tests {
         assert_eq!(l, vec![e("c"), e("a"), e("b")]);
         push(&mut l, e("d"), 3);
         assert_eq!(l, vec![e("d"), e("c"), e("a")]);
-        push(&mut l, Entry { query: "d".into(), regex: true }, 3);
+        push(
+            &mut l,
+            Entry {
+                query: "d".into(),
+                regex: true,
+            },
+            3,
+        );
         assert_eq!(l.len(), 3, "same text in regex mode is a separate entry");
     }
 

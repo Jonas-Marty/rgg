@@ -92,7 +92,11 @@ fn key_label(k: &KeyEvent) -> String {
         other => format!("{other:?}"),
     };
     let mut out = String::new();
-    for (m, name) in [(KeyModifiers::CONTROL, "Ctrl+"), (KeyModifiers::ALT, "Alt+"), (KeyModifiers::SHIFT, "Shift+")] {
+    for (m, name) in [
+        (KeyModifiers::CONTROL, "Ctrl+"),
+        (KeyModifiers::ALT, "Alt+"),
+        (KeyModifiers::SHIFT, "Shift+"),
+    ] {
         if k.modifiers.contains(m) {
             out.push_str(name);
         }
@@ -228,7 +232,13 @@ fn main_script() -> Vec<Step> {
     ];
     // Resize the panes, hide and show the preview.
     s.extend(repeat(|| alt(KeyCode::Right), 8, 120));
-    s.extend([Step::Hold(1000), alt(Char('p')), Step::Hold(1500), alt(Char('p')), Step::Hold(900)]);
+    s.extend([
+        Step::Hold(1000),
+        alt(Char('p')),
+        Step::Hold(1500),
+        alt(Char('p')),
+        Step::Hold(900),
+    ]);
     s.extend(repeat(|| alt(KeyCode::Left), 8, 120));
     s.push(Step::Hold(2500));
     s
@@ -281,7 +291,11 @@ fn seed_history(app: &mut App, q: &str) {
 }
 
 /// Plays `script` and captures the frames; with `still_at`, also the frame after that step.
-fn record(app: &mut App, script: Vec<Step>, still_at: Option<usize>) -> (Vec<Frame>, Option<Frame>) {
+fn record(
+    app: &mut App,
+    script: Vec<Step>,
+    still_at: Option<usize>,
+) -> (Vec<Frame>, Option<Frame>) {
     use KeyCode::*;
     let mut term = Terminal::new(TestBackend::new(COLS, ROWS)).unwrap();
     let mut frames: Vec<Frame> = Vec::new();
@@ -303,7 +317,11 @@ fn record(app: &mut App, script: Vec<Step>, still_at: Option<usize>) -> (Vec<Fra
                     Some((ref last, n)) if *last == label && since_key < KEY_SHOWN_MS => n + 1,
                     _ => 1,
                 };
-                let shown = if count > 1 { format!("{label} ×{count}") } else { label.clone() };
+                let shown = if count > 1 {
+                    format!("{label} ×{count}")
+                } else {
+                    label.clone()
+                };
                 repeat = Some((label, count));
                 since_key = 0;
                 capture(&mut term, app, &mut frames, Some(shown), 120);
@@ -319,7 +337,12 @@ fn record(app: &mut App, script: Vec<Step>, still_at: Option<usize>) -> (Vec<Fra
         }
         if still_at == Some(i) {
             let f = frames.last().unwrap();
-            still = Some(Frame { buf: f.buf.clone(), cursor: f.cursor, keys: None, ms: 0 });
+            still = Some(Frame {
+                buf: f.buf.clone(),
+                cursor: f.cursor,
+                keys: None,
+                ms: 0,
+            });
         }
     }
     (fade_keys(frames), still)
@@ -327,10 +350,21 @@ fn record(app: &mut App, script: Vec<Step>, still_at: Option<usize>) -> (Vec<Fra
 
 /// For checking single frames: DEMO_FRAMES=<dir> writes each frame as its own SVG.
 fn dump_frames(name: &str, frames: &[Frame]) {
-    let Some(dir) = std::env::var_os("DEMO_FRAMES") else { return };
+    let Some(dir) = std::env::var_os("DEMO_FRAMES") else {
+        return;
+    };
     for (i, f) in frames.iter().enumerate() {
-        let one = Frame { buf: f.buf.clone(), cursor: f.cursor, keys: f.keys.clone(), ms: 0 };
-        std::fs::write(Path::new(&dir).join(format!("{name}-{i:03}.svg")), render(&[one], false)).unwrap();
+        let one = Frame {
+            buf: f.buf.clone(),
+            cursor: f.cursor,
+            keys: f.keys.clone(),
+            ms: 0,
+        };
+        std::fs::write(
+            Path::new(&dir).join(format!("{name}-{i:03}.svg")),
+            render(&[one], false),
+        )
+        .unwrap();
     }
 }
 
@@ -339,8 +373,16 @@ fn fade_keys(frames: Vec<Frame>) -> Vec<Frame> {
     let mut out = Vec::with_capacity(frames.len());
     for f in frames {
         if f.keys.is_some() && f.ms > KEY_SHOWN_MS + 200 {
-            let rest = Frame { buf: f.buf.clone(), cursor: f.cursor, keys: None, ms: f.ms - KEY_SHOWN_MS };
-            out.push(Frame { ms: KEY_SHOWN_MS, ..f });
+            let rest = Frame {
+                buf: f.buf.clone(),
+                cursor: f.cursor,
+                keys: None,
+                ms: f.ms - KEY_SHOWN_MS,
+            };
+            out.push(Frame {
+                ms: KEY_SHOWN_MS,
+                ..f
+            });
             out.push(rest);
         } else {
             out.push(f);
@@ -383,7 +425,12 @@ fn capture(
         last.ms += ms;
         return;
     }
-    frames.push(Frame { buf, cursor, keys, ms });
+    frames.push(Frame {
+        buf,
+        cursor,
+        keys,
+        ms,
+    });
 }
 
 fn color(c: Color, default: &str) -> String {
@@ -411,7 +458,9 @@ fn color(c: Color, default: &str) -> String {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// SVG for one terminal row (background runs, then text runs), positioned at y = 0.
@@ -424,7 +473,12 @@ fn row_svg(buf: &Buffer, y: u16, cursor: Option<u16>) -> String {
         if c.modifier.contains(Modifier::REVERSED) ^ (cursor == Some(x)) {
             std::mem::swap(&mut fg, &mut bg);
         }
-        cells.push((c.symbol().to_string(), fg, bg, c.modifier.contains(Modifier::BOLD)));
+        cells.push((
+            c.symbol().to_string(),
+            fg,
+            bg,
+            c.modifier.contains(Modifier::BOLD),
+        ));
     }
     // Backgrounds.
     let mut x = 0;
@@ -460,7 +514,13 @@ fn row_svg(buf: &Buffer, y: u16, cursor: Option<u16>) -> String {
             if !blank && (*f != fg || *b != bold) {
                 break;
             }
-            text.push_str(if s.is_empty() { "" } else if blank { " " } else { s });
+            text.push_str(if s.is_empty() {
+                ""
+            } else if blank {
+                " "
+            } else {
+                s
+            });
             if !blank {
                 end = x + 1;
             }
@@ -527,7 +587,10 @@ fn render(frames: &[Frame], animate: bool) -> String {
     );
     if animate {
         let total: u64 = frames.iter().map(|f| f.ms.max(1)).sum();
-        let _ = write!(css, ".f{{visibility:hidden;animation:{total}ms step-end infinite}}");
+        let _ = write!(
+            css,
+            ".f{{visibility:hidden;animation:{total}ms step-end infinite}}"
+        );
         let mut t = 0;
         for (i, f) in frames.iter().enumerate() {
             let a = t as f64 * 100.0 / total as f64;

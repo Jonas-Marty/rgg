@@ -27,11 +27,17 @@ enum Token {
 /// Parses `query` into OR-ed AND groups. `None` when it has no operators (or only operators).
 pub fn parse(query: &str, mode: Mode) -> Result<Option<Vec<Group>>, String> {
     let tokens = tokenize(query, mode);
-    if !tokens.iter().any(|t| matches!(t, Token::And | Token::Or | Token::Not)) {
+    if !tokens
+        .iter()
+        .any(|t| matches!(t, Token::And | Token::Or | Token::Not))
+    {
         return Ok(None);
     }
     let mut groups = Vec::new();
-    let mut cur = Group { terms: vec![], negated: vec![] };
+    let mut cur = Group {
+        terms: vec![],
+        negated: vec![],
+    };
     let mut not = false;
     for t in tokens {
         match t {
@@ -44,7 +50,13 @@ pub fn parse(query: &str, mode: Mode) -> Result<Option<Vec<Group>>, String> {
             Token::And => not = false,
             Token::Or => {
                 not = false;
-                groups.push(std::mem::replace(&mut cur, Group { terms: vec![], negated: vec![] }));
+                groups.push(std::mem::replace(
+                    &mut cur,
+                    Group {
+                        terms: vec![],
+                        negated: vec![],
+                    },
+                ));
             }
         }
     }
@@ -63,18 +75,22 @@ fn tokenize(query: &str, mode: Mode) -> Vec<Token> {
     let b = query.as_bytes();
     // A space that separates words; in regex mode `\ ` is a literal space.
     let plain_space = |i: usize| {
-        b[i] == b' ' && (mode == Mode::Literal || b[..i].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 0)
+        b[i] == b' '
+            && (mode == Mode::Literal
+                || b[..i].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 0)
     };
     let mut tokens = Vec::new();
     let mut seg_start = 0;
     let mut i = 0;
     while i < b.len() {
-        let op = [("AND", Token::And), ("OR", Token::Or), ("NOT", Token::Not)].into_iter().find(|(w, _)| {
-            let end = i + w.len();
-            b[i..].starts_with(w.as_bytes())
-                && (i == 0 || plain_space(i - 1))
-                && (end == b.len() || b[end] == b' ')
-        });
+        let op = [("AND", Token::And), ("OR", Token::Or), ("NOT", Token::Not)]
+            .into_iter()
+            .find(|(w, _)| {
+                let end = i + w.len();
+                b[i..].starts_with(w.as_bytes())
+                    && (i == 0 || plain_space(i - 1))
+                    && (end == b.len() || b[end] == b' ')
+            });
         if let Some((w, tok)) = op {
             push_term(&mut tokens, &query[seg_start..i], mode);
             tokens.push(tok);
@@ -91,7 +107,10 @@ fn tokenize(query: &str, mode: Mode) -> Vec<Token> {
 fn push_term(tokens: &mut Vec<Token>, seg: &str, mode: Mode) {
     let mut t = seg.trim_matches(' ').to_string();
     // Keep a trailing space that a backslash escapes (`foo\ `).
-    if mode == Mode::Regex && t.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1 && seg.trim_start_matches(' ').len() > t.len() {
+    if mode == Mode::Regex
+        && t.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1
+        && seg.trim_start_matches(' ').len() > t.len()
+    {
         t.push(' ');
     }
     if !t.is_empty() {
@@ -139,9 +158,16 @@ impl Filter {
 
 /// Builds the matcher for a query: the highlight matcher (positive terms) and, for a query
 /// with operators, the filter that decides which lines / files count.
-pub fn compile(query: &str, mode: Mode, case: Case, scope: Scope) -> Result<(RegexMatcher, Option<Filter>), String> {
+pub fn compile(
+    query: &str,
+    mode: Mode,
+    case: Case,
+    scope: Scope,
+) -> Result<(RegexMatcher, Option<Filter>), String> {
     let Some(groups) = parse(query, mode)? else {
-        return crate::search::build_matcher(query, mode, case).map(|m| (m, None)).map_err(|e| format!("regex error: {e}"));
+        return crate::search::build_matcher(query, mode, case)
+            .map(|m| (m, None))
+            .map_err(|e| format!("regex error: {e}"));
     };
     let mut names: Vec<(String, bool)> = Vec::new(); // (pattern, negated-only)
     let mut index = |s: &String| match names.iter().position(|(n, _)| n == s) {
@@ -153,8 +179,16 @@ pub fn compile(query: &str, mode: Mode, case: Case, scope: Scope) -> Result<(Reg
     };
     let mut bits = Vec::new();
     for g in &groups {
-        let pos = g.terms.iter().map(&mut index).fold(0u64, |a, i| a | 1u64.checked_shl(i as u32).unwrap_or(0));
-        let neg = g.negated.iter().map(&mut index).fold(0u64, |a, i| a | 1u64.checked_shl(i as u32).unwrap_or(0));
+        let pos = g
+            .terms
+            .iter()
+            .map(&mut index)
+            .fold(0u64, |a, i| a | 1u64.checked_shl(i as u32).unwrap_or(0));
+        let neg = g
+            .negated
+            .iter()
+            .map(&mut index)
+            .fold(0u64, |a, i| a | 1u64.checked_shl(i as u32).unwrap_or(0));
         bits.push((pos, neg));
     }
     if names.len() > 64 {
@@ -167,13 +201,25 @@ pub fn compile(query: &str, mode: Mode, case: Case, scope: Scope) -> Result<(Reg
             }
         }
     }
-    let regexes: Vec<String> = names.iter().map(|(n, _)| term_regex(n, mode, case)).collect();
+    let regexes: Vec<String> = names
+        .iter()
+        .map(|(n, _)| term_regex(n, mode, case))
+        .collect();
     let build = |p: &str| {
-        RegexMatcherBuilder::new()
-            .build(p)
-            .map_err(|e| format!("regex error: {}", e.to_string().split_whitespace().collect::<Vec<_>>().join(" ")))
+        RegexMatcherBuilder::new().build(p).map_err(|e| {
+            format!(
+                "regex error: {}",
+                e.to_string()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        })
     };
-    let terms = regexes.iter().map(|r| build(r)).collect::<Result<Vec<_>, _>>()?;
+    let terms = regexes
+        .iter()
+        .map(|r| build(r))
+        .collect::<Result<Vec<_>, _>>()?;
     let positive = bits.iter().fold(0, |a, (p, _)| a | p);
     let join = |only_pos: bool| {
         regexes
@@ -186,7 +232,16 @@ pub fn compile(query: &str, mode: Mode, case: Case, scope: Scope) -> Result<(Reg
     };
     let highlight = build(&join(true))?;
     let scan = build(&join(false))?;
-    Ok((highlight, Some(Filter { scope, terms, groups: bits, positive, scan })))
+    Ok((
+        highlight,
+        Some(Filter {
+            scope,
+            terms,
+            groups: bits,
+            positive,
+            scan,
+        }),
+    ))
 }
 
 /// Regex for one term with its own case rule (smart case looks at each term separately).
@@ -255,15 +310,30 @@ mod tests {
     fn parses_operators_with_precedence() {
         let p = |q| parse(q, Mode::Literal).unwrap();
         assert_eq!(p("foo bar"), None);
-        assert_eq!(p("ANDROID OR_X xAND FOO_AND_BAR"), None, "only whole words are operators");
+        assert_eq!(
+            p("ANDROID OR_X xAND FOO_AND_BAR"),
+            None,
+            "only whole words are operators"
+        );
         assert_eq!(p("AND"), None, "only an operator: searched as text");
-        assert_eq!(p("Error AND Stack"), Some(vec![g(&["Error", "Stack"], &[])]));
+        assert_eq!(
+            p("Error AND Stack"),
+            Some(vec![g(&["Error", "Stack"], &[])])
+        );
         assert_eq!(
             p("Error AND NOT Stack OR Warn"),
             Some(vec![g(&["Error"], &["Stack"]), g(&["Warn"], &[])])
         );
-        assert_eq!(p("user name AND id"), Some(vec![g(&["user name", "id"], &[])]), "terms keep inner spaces");
-        assert_eq!(p("foo AND "), Some(vec![g(&["foo"], &[])]), "dangling operator while typing");
+        assert_eq!(
+            p("user name AND id"),
+            Some(vec![g(&["user name", "id"], &[])]),
+            "terms keep inner spaces"
+        );
+        assert_eq!(
+            p("foo AND "),
+            Some(vec![g(&["foo"], &[])]),
+            "dangling operator while typing"
+        );
         assert_eq!(p("foo NOT bar"), Some(vec![g(&["foo"], &["bar"])]));
         assert!(parse("NOT foo", Mode::Literal).is_err());
         assert!(parse("a OR NOT b", Mode::Literal).is_err());
@@ -272,9 +342,20 @@ mod tests {
     #[test]
     fn escaped_space_is_not_a_separator_in_regex_mode() {
         assert_eq!(parse(r"foo\ AND\ bar", Mode::Regex).unwrap(), None);
-        assert_eq!(parse(r"foo\ AND bar", Mode::Regex).unwrap(), None, "space before AND is escaped");
-        assert_eq!(parse(r"a\\ AND b", Mode::Regex).unwrap(), Some(vec![g(&[r"a\\", "b"], &[])]), "escaped backslash");
-        assert_eq!(parse(r"foo\  AND b", Mode::Regex).unwrap(), Some(vec![g(&[r"foo\ ", "b"], &[])]));
+        assert_eq!(
+            parse(r"foo\ AND bar", Mode::Regex).unwrap(),
+            None,
+            "space before AND is escaped"
+        );
+        assert_eq!(
+            parse(r"a\\ AND b", Mode::Regex).unwrap(),
+            Some(vec![g(&[r"a\\", "b"], &[])]),
+            "escaped backslash"
+        );
+        assert_eq!(
+            parse(r"foo\  AND b", Mode::Regex).unwrap(),
+            Some(vec![g(&[r"foo\ ", "b"], &[])])
+        );
         assert_eq!(
             parse(r"foo\ AND bar", Mode::Literal).unwrap(),
             Some(vec![g(&[r"foo\", "bar"], &[])]),
@@ -284,16 +365,31 @@ mod tests {
 
     #[test]
     fn filter_evaluates_lines_and_files() {
-        let (hl, f) = compile("Error AND NOT Stack OR warn", Mode::Literal, Case::Smart, Scope::Line).unwrap();
+        let (hl, f) = compile(
+            "Error AND NOT Stack OR warn",
+            Mode::Literal,
+            Case::Smart,
+            Scope::Line,
+        )
+        .unwrap();
         let f = f.unwrap();
         let ok = |l: &str| f.satisfied(f.mask(l.as_bytes())) != 0;
         assert!(ok("Error here"));
         assert!(!ok("Error in Stack"));
-        assert!(ok("WARN: x"), "lower-case term is case-insensitive under smart case");
+        assert!(
+            ok("WARN: x"),
+            "lower-case term is case-insensitive under smart case"
+        );
         assert!(!ok("error here"), "upper-case term is case-sensitive");
-        assert!(hl.is_match(b"Error").unwrap() && !hl.is_match(b"Stack").unwrap(), "negated terms are not highlighted");
+        assert!(
+            hl.is_match(b"Error").unwrap() && !hl.is_match(b"Stack").unwrap(),
+            "negated terms are not highlighted"
+        );
         assert!(f.scan.is_match(b"Stack").unwrap());
-        assert!(!f.hopeless(f.mask(b"Stack")), "warn group is still possible");
+        assert!(
+            !f.hopeless(f.mask(b"Stack")),
+            "warn group is still possible"
+        );
     }
 
     #[test]
@@ -306,9 +402,15 @@ mod tests {
 
     #[test]
     fn smart_case_trigger_ignores_operators_and_escapes() {
-        assert_eq!(smart_case_trigger(".instanceuid = dicomU", Mode::Literal), Some('U'));
+        assert_eq!(
+            smart_case_trigger(".instanceuid = dicomU", Mode::Literal),
+            Some('U')
+        );
         assert_eq!(smart_case_trigger("foo AND bar", Mode::Literal), None);
-        assert_eq!(smart_case_trigger("foo AND NOT Bar", Mode::Literal), Some('B'));
+        assert_eq!(
+            smart_case_trigger("foo AND NOT Bar", Mode::Literal),
+            Some('B')
+        );
         assert_eq!(smart_case_trigger(r"\Sfoo\W", Mode::Regex), None);
         assert_eq!(smart_case_trigger(r"\Sfoo\W", Mode::Literal), Some('S'));
     }

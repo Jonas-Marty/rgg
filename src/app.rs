@@ -6,13 +6,15 @@ use crate::history;
 use crate::preview::Preview;
 use crate::search::{self, FileResult, Msg, Occurrence};
 use grep_regex::RegexMatcher;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Position, Rect};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
@@ -57,7 +59,10 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 pub enum Status {
     Idle,
     Searching,
-    Done { elapsed: Duration, limit_reached: bool },
+    Done {
+        elapsed: Duration,
+        limit_reached: bool,
+    },
     Error(String),
 }
 
@@ -74,7 +79,8 @@ impl TypePicker {
         // Names first, then types whose globs match, so "props" also finds `msbuild`.
         let f = self.filter.to_lowercase();
         let by_name = (0..self.all.len()).filter(|&i| self.all[i].0.contains(&f));
-        let by_glob = (0..self.all.len()).filter(|&i| !self.all[i].0.contains(&f) && self.all[i].1.to_lowercase().contains(&f));
+        let by_glob = (0..self.all.len())
+            .filter(|&i| !self.all[i].0.contains(&f) && self.all[i].1.to_lowercase().contains(&f));
         by_name.chain(by_glob).collect()
     }
 
@@ -82,13 +88,22 @@ impl TypePicker {
     /// `*.props`) that no type has: (name, glob). Shown as an extra row after the list.
     pub fn proposal(&self) -> Option<(String, String)> {
         let f = self.filter.trim();
-        let ext = f.strip_prefix("*.").or_else(|| f.strip_prefix('.')).unwrap_or(f);
-        if ext.is_empty() || !ext.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')) {
+        let ext = f
+            .strip_prefix("*.")
+            .or_else(|| f.strip_prefix('.'))
+            .unwrap_or(f);
+        if ext.is_empty()
+            || !ext
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        {
             return None;
         }
         let name = ext.to_ascii_lowercase();
         let glob = format!("*.{name}");
-        let taken = self.all.iter().any(|(n, globs)| *n == name || globs.split(", ").any(|g| g.eq_ignore_ascii_case(&glob)));
+        let taken = self.all.iter().any(|(n, globs)| {
+            *n == name || globs.split(", ").any(|g| g.eq_ignore_ascii_case(&glob))
+        });
         (!taken).then_some((name, glob))
     }
 
@@ -155,8 +170,7 @@ pub const SETTINGS: &[&str] = &[
 /// Settings that are stored per folder.
 pub const FOLDER_SETTINGS: &[usize] = &[item::MODE, item::HIDDEN, item::IGNORED];
 /// Settings shown as plain values instead of ‹ choices ›.
-pub const VALUE_SETTINGS: &[usize] =
-    &[
+pub const VALUE_SETTINGS: &[usize] = &[
     item::MAX_SIZE,
     item::SKIP_EXT,
     item::MEMORY,
@@ -376,7 +390,10 @@ impl App {
     }
 
     fn current_entry(&self) -> history::Entry {
-        history::Entry { query: self.query.clone(), regex: self.folder.mode == Mode::Regex }
+        history::Entry {
+            query: self.query.clone(),
+            regex: self.folder.mode == Mode::Regex,
+        }
     }
 
     /// Alt+Up (`older` = true) / Alt+Down through the history.
@@ -393,13 +410,20 @@ impl App {
         };
         let entry = match pos {
             Some(p) => self.history[p].clone(),
-            None => self.history_draft.take().unwrap_or_else(|| self.current_entry()),
+            None => self
+                .history_draft
+                .take()
+                .unwrap_or_else(|| self.current_entry()),
         };
         self.history_pos = pos;
         self.query = entry.query;
         self.cursor = self.query.len();
         // Session only, like --regex: the folder's saved mode stays as it is.
-        self.folder.mode = if entry.regex { Mode::Regex } else { Mode::Literal };
+        self.folder.mode = if entry.regex {
+            Mode::Regex
+        } else {
+            Mode::Literal
+        };
         self.start_search();
     }
 
@@ -414,10 +438,12 @@ impl App {
         let entry = self.current_entry();
         let limit = self.cfg.history_size;
         match &self.history_path {
-            Some(path) => match history::update(path, &self.folder_key, |l| history::push(l, entry, limit)) {
-                Ok(list) => self.history = list,
-                Err(e) => self.message = Some(format!("cannot save history: {e}")),
-            },
+            Some(path) => {
+                match history::update(path, &self.folder_key, |l| history::push(l, entry, limit)) {
+                    Ok(list) => self.history = list,
+                    Err(e) => self.message = Some(format!("cannot save history: {e}")),
+                }
+            }
             None => history::push(&mut self.history, entry, limit),
         }
         self.history_pos = None;
@@ -443,7 +469,11 @@ impl App {
             return total;
         }
         let w = (total as u32 * self.split as u32 / 1000) as u16;
-        if total >= 2 * PANE_MIN { w.clamp(PANE_MIN, total - PANE_MIN) } else { w }
+        if total >= 2 * PANE_MIN {
+            w.clamp(PANE_MIN, total - PANE_MIN)
+        } else {
+            w
+        }
     }
 
     /// Moves the split by `delta` columns, showing the preview again if it was hidden.
@@ -511,7 +541,11 @@ impl App {
         let mut changed = false;
         // From memory a search takes a few ms: start it right after the queued keys are
         // handled. From disk, wait until typing pauses.
-        let debounce = if self.cache_ready() { Duration::ZERO } else { DEBOUNCE };
+        let debounce = if self.cache_ready() {
+            Duration::ZERO
+        } else {
+            DEBOUNCE
+        };
         if self.pending_since.is_some_and(|t| t.elapsed() >= debounce) {
             self.start_search();
             changed = true;
@@ -522,14 +556,26 @@ impl App {
                     self.insert_file(file);
                     changed = true;
                 }
-                Msg::Done { generation, elapsed, limit_reached } if generation == self.generation => {
-                    self.status = Status::Done { elapsed, limit_reached };
+                Msg::Done {
+                    generation,
+                    elapsed,
+                    limit_reached,
+                } if generation == self.generation => {
+                    self.status = Status::Done {
+                        elapsed,
+                        limit_reached,
+                    };
                     self.start_probe();
                     // Only a complete result set can bound later searches.
                     match self.running_narrowable.take() {
                         Some((key, query)) if !limit_reached => {
                             let files = self.files.iter().map(|f| f.rel.clone()).collect();
-                            self.completed = Some(Completed { key, query, files: Arc::new(files), at: Instant::now() });
+                            self.completed = Some(Completed {
+                                key,
+                                query,
+                                files: Arc::new(files),
+                                at: Instant::now(),
+                            });
                         }
                         _ => {}
                     }
@@ -552,7 +598,9 @@ impl App {
 
     /// Drains the ignore-case counting search.
     fn tick_probe(&mut self) -> bool {
-        let Some((generation, rx, count)) = &mut self.probe else { return false };
+        let Some((generation, rx, count)) = &mut self.probe else {
+            return false;
+        };
         if *generation != self.generation {
             self.probe = None;
             return false;
@@ -586,12 +634,27 @@ impl App {
         if !self.files.is_empty() || !self.from_memory || self.exact_case().is_none() {
             return;
         }
-        let Some(files) = self.cache.as_ref().and_then(|c| c.snapshot()) else { return };
-        let Ok((matcher, filter)) = crate::expr::compile(&self.query, self.folder.mode, Case::Insensitive, self.cfg.scope) else {
+        let Some(files) = self.cache.as_ref().and_then(|c| c.snapshot()) else {
+            return;
+        };
+        let Ok((matcher, filter)) = crate::expr::compile(
+            &self.query,
+            self.folder.mode,
+            Case::Insensitive,
+            self.cfg.scope,
+        ) else {
             return;
         };
         let (tx, rx) = channel();
-        search::spawn_memory(self.params(None), matcher, filter.map(Arc::new), files, self.generation, tx, self.cancel.clone());
+        search::spawn_memory(
+            self.params(None),
+            matcher,
+            filter.map(Arc::new),
+            files,
+            self.generation,
+            tx,
+            self.cancel.clone(),
+        );
         self.probe = Some((self.generation, rx, 0));
     }
 
@@ -642,9 +705,12 @@ impl App {
         } else {
             Ok(None)
         };
-        let built = crate::expr::compile(&self.query, self.folder.mode, self.cfg.case, self.cfg.scope)
-            .and_then(|m| search::build_types(&self.folder.types, &self.cfg.custom_types).map(|t| (m, t)))
-            .and_then(|mt| skip.map(|s| (mt, s)));
+        let built =
+            crate::expr::compile(&self.query, self.folder.mode, self.cfg.case, self.cfg.scope)
+                .and_then(|m| {
+                    search::build_types(&self.folder.types, &self.cfg.custom_types).map(|t| (m, t))
+                })
+                .and_then(|mt| skip.map(|s| (mt, s)));
         let (((matcher, filter), types), skip) = match built {
             Ok(v) => v,
             Err(e) => {
@@ -672,7 +738,15 @@ impl App {
             self.following = false;
             self.narrowed = false;
             self.running_narrowable = None;
-            search::spawn_memory(params, matcher, filter, files, self.generation, self.tx.clone(), self.cancel.clone());
+            search::spawn_memory(
+                params,
+                matcher,
+                filter,
+                files,
+                self.generation,
+                self.tx.clone(),
+                self.cancel.clone(),
+            );
             return;
         }
         if let Some(feed) = self.cache.as_ref().and_then(|c| c.feed()) {
@@ -682,7 +756,15 @@ impl App {
             self.following = true;
             self.narrowed = false;
             self.running_narrowable = None;
-            search::spawn_feed(params, matcher, filter, feed, self.generation, self.tx.clone(), self.cancel.clone());
+            search::spawn_feed(
+                params,
+                matcher,
+                filter,
+                feed,
+                self.generation,
+                self.tx.clone(),
+                self.cancel.clone(),
+            );
             return;
         }
         self.from_memory = false;
@@ -692,7 +774,14 @@ impl App {
         self.running_narrowable = literal.then(|| (self.narrow_key(), self.query.clone()));
         self.narrowed = narrow_to.is_some();
         match narrow_to {
-            Some(files) => search::spawn_list(params, matcher, files, self.generation, self.tx.clone(), self.cancel.clone()),
+            Some(files) => search::spawn_list(
+                params,
+                matcher,
+                files,
+                self.generation,
+                self.tx.clone(),
+                self.cancel.clone(),
+            ),
             None => search::spawn(
                 params,
                 matcher,
@@ -759,7 +848,11 @@ impl App {
             hidden: self.folder.hidden,
             no_ignore: self.folder.no_ignore,
             max_size: self.cfg.max_file_size_mb,
-            skip: if self.folder.types.is_empty() { self.cfg.skip_extensions.clone() } else { Vec::new() },
+            skip: if self.folder.types.is_empty() {
+                self.cfg.skip_extensions.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -894,7 +987,14 @@ impl App {
         let f = f - 1;
         let within = row - self.offsets[f];
         if within < self.rows_of(&self.files[f]) {
-            RowRef::Item(f, if self.cfg.list_mode == ListMode::Match { within } else { 0 })
+            RowRef::Item(
+                f,
+                if self.cfg.list_mode == ListMode::Match {
+                    within
+                } else {
+                    0
+                },
+            )
         } else {
             RowRef::Header(f + 1)
         }
@@ -943,9 +1043,10 @@ impl App {
     pub fn repo_label(&self, repo: &std::path::Path) -> String {
         match repo.strip_prefix(&self.search_root) {
             Ok(p) if !p.as_os_str().is_empty() => p.to_string_lossy().into_owned(),
-            _ => repo
-                .file_name()
-                .map_or_else(|| repo.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()),
+            _ => repo.file_name().map_or_else(
+                || repo.to_string_lossy().into_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
         }
     }
 
@@ -963,7 +1064,8 @@ impl App {
     }
 
     fn selected_key(&self) -> Option<OccKey> {
-        self.selected().map(|(f, m)| (f.rel.clone(), m.line, m.start))
+        self.selected()
+            .map(|(f, m)| (f.rel.clone(), m.line, m.start))
     }
 
     // --------------------------------------------------------------- preview
@@ -1077,12 +1179,19 @@ impl App {
             KeyCode::Char(c) if ctrl == alt => self.insert_char(c),
             KeyCode::Char('c') if ctrl => self.quit = true,
             KeyCode::Char('r') if ctrl => {
-                let mode = if self.folder.mode == Mode::Literal { Mode::Regex } else { Mode::Literal };
+                let mode = if self.folder.mode == Mode::Literal {
+                    Mode::Regex
+                } else {
+                    Mode::Literal
+                };
                 self.update_folder(|f| f.mode = mode);
             }
             KeyCode::Char('t') if ctrl => self.open_types(),
             KeyCode::Char('o') if ctrl => {
-                self.popup = Popup::Settings(SettingsState { cursor: 0, editing: None })
+                self.popup = Popup::Settings(SettingsState {
+                    cursor: 0,
+                    editing: None,
+                })
             }
             KeyCode::Char('n') if ctrl => self.step_match(1),
             KeyCode::Char('p') if ctrl => self.step_match(-1),
@@ -1097,7 +1206,9 @@ impl App {
                 self.toggle_wrap();
                 self.save_config();
             }
-            KeyCode::Char('p') | KeyCode::Char('P') if alt => self.show_preview = !self.show_preview,
+            KeyCode::Char('p') | KeyCode::Char('P') if alt => {
+                self.show_preview = !self.show_preview
+            }
             KeyCode::Char('c') | KeyCode::Char('C') if alt => self.cycle_case(),
             KeyCode::Left if alt => self.nudge_split(-(self.cfg.resize_step.max(1) as i32)),
             KeyCode::Right if alt => self.nudge_split(self.cfg.resize_step.max(1) as i32),
@@ -1118,8 +1229,12 @@ impl App {
             KeyCode::Char('d' | 'D') if alt => self.delete_word_right(),
             KeyCode::Left if ctrl => self.cursor = word_part_start(&self.query[..self.cursor]),
             KeyCode::Right if ctrl => self.cursor += word_part_end(&self.query[self.cursor..]),
-            KeyCode::Char('b' | 'B') if alt => self.cursor = word_part_start(&self.query[..self.cursor]),
-            KeyCode::Char('f' | 'F') if alt => self.cursor += word_part_end(&self.query[self.cursor..]),
+            KeyCode::Char('b' | 'B') if alt => {
+                self.cursor = word_part_start(&self.query[..self.cursor])
+            }
+            KeyCode::Char('f' | 'F') if alt => {
+                self.cursor += word_part_end(&self.query[self.cursor..])
+            }
             KeyCode::Delete => {
                 if self.cursor < self.query.len() {
                     self.query.remove(self.cursor);
@@ -1199,7 +1314,10 @@ impl App {
         if crate::expr::parse(&self.query, self.folder.mode).is_ok_and(|e| e.is_some()) {
             self.start_search();
         } else {
-            self.message = Some(format!("AND / NOT now apply to the same {}", self.scope_name()));
+            self.message = Some(format!(
+                "AND / NOT now apply to the same {}",
+                self.scope_name()
+            ));
         }
     }
 
@@ -1220,11 +1338,18 @@ impl App {
     /// (folder = the file's repository, file, line, UTF-16 column).
     pub fn editor_target(&self) -> Option<(PathBuf, PathBuf, u64, usize)> {
         let (file, m) = self.selected()?;
-        Some((file.repo.to_path_buf(), self.search_root.join(&file.rel), m.line, m.col))
+        Some((
+            file.repo.to_path_buf(),
+            self.search_root.join(&file.rel),
+            m.line,
+            m.col,
+        ))
     }
 
     fn open_editor(&mut self) {
-        let Some((root, abs, line, col)) = self.editor_target() else { return };
+        let Some((root, abs, line, col)) = self.editor_target() else {
+            return;
+        };
         let opened = crate::editor::open(&self.cfg.editor_command, &root, &abs, line, col);
         if opened.is_ok() {
             self.record_history();
@@ -1250,7 +1375,10 @@ impl App {
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) if on_handle => {
                 let now = Instant::now();
-                if self.last_split_click.is_some_and(|t| now - t < DOUBLE_CLICK) {
+                if self
+                    .last_split_click
+                    .is_some_and(|t| now - t < DOUBLE_CLICK)
+                {
                     self.split = SPLIT_DEFAULT;
                     self.last_split_click = None;
                 } else {
@@ -1269,7 +1397,9 @@ impl App {
                 self.scroll_drag = true;
                 self.jump_preview(ev.row);
             }
-            MouseEventKind::Drag(MouseButton::Left) if self.scroll_drag => self.jump_preview(ev.row),
+            MouseEventKind::Drag(MouseButton::Left) if self.scroll_drag => {
+                self.jump_preview(ev.row)
+            }
             MouseEventKind::Up(MouseButton::Left) if self.scroll_drag => self.scroll_drag = false,
             MouseEventKind::ScrollDown if in_list => self.move_rows(1),
             MouseEventKind::ScrollUp if in_list => self.move_rows(-1),
@@ -1294,7 +1424,9 @@ impl App {
     fn update_folder(&mut self, change: impl Fn(&mut FolderSettings)) {
         change(&mut self.folder);
         change(&mut self.saved_folder);
-        self.cfg.folders.insert(self.folder_key.clone(), self.saved_folder.clone());
+        self.cfg
+            .folders
+            .insert(self.folder_key.clone(), self.saved_folder.clone());
         self.folder_saved = true;
         self.cfg_dirty = true;
         self.save_config();
@@ -1307,8 +1439,10 @@ impl App {
             return;
         }
         if !self.store.writable {
-            self.message =
-                Some("config file is invalid: changes are not saved (Ctrl+O → Config file to overwrite)".into());
+            self.message = Some(
+                "config file is invalid: changes are not saved (Ctrl+O → Config file to overwrite)"
+                    .into(),
+            );
             return;
         }
         let Some(path) = &self.store.path else {
@@ -1332,7 +1466,9 @@ impl App {
     }
 
     fn key_types(&mut self, key: KeyEvent) {
-        let Popup::Types(p) = &mut self.popup else { return };
+        let Popup::Types(p) = &mut self.popup else {
+            return;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let visible = p.visible();
@@ -1344,7 +1480,9 @@ impl App {
                 return;
             }
         }
-        let Popup::Types(p) = &mut self.popup else { return };
+        let Popup::Types(p) = &mut self.popup else {
+            return;
+        };
         match key.code {
             KeyCode::Esc => self.popup = Popup::None,
             KeyCode::Enter => {
@@ -1385,16 +1523,24 @@ impl App {
     /// The filter is cleared, so the list shows the new type among the others.
     fn create_proposed_type(&mut self) {
         let Popup::Types(p) = &self.popup else { return };
-        let Some((name, glob)) = p.proposal() else { return };
+        let Some((name, glob)) = p.proposal() else {
+            return;
+        };
         self.cfg.custom_types.insert(name.clone(), vec![glob]);
         self.cfg_dirty = true;
         self.save_config();
         let all = search::type_definitions(&self.cfg.custom_types);
-        let Popup::Types(p) = &mut self.popup else { return };
+        let Popup::Types(p) = &mut self.popup else {
+            return;
+        };
         p.all = all;
         p.selected.insert(name.clone());
         p.filter.clear();
-        p.cursor = p.visible().iter().position(|&i| p.all[i].0 == name).unwrap_or(0);
+        p.cursor = p
+            .visible()
+            .iter()
+            .position(|&i| p.all[i].0 == name)
+            .unwrap_or(0);
         p.offset = 0;
     }
 
@@ -1419,7 +1565,12 @@ impl App {
             },
             item::GROUP => on_off(self.cfg.group_by_repo),
             item::WRAP => on_off(self.cfg.wrap),
-            item::AFTER_OPEN => if self.cfg.quit_after_open { "quit" } else { "stay open" }.into(),
+            item::AFTER_OPEN => if self.cfg.quit_after_open {
+                "quit"
+            } else {
+                "stay open"
+            }
+            .into(),
             item::MAX_SIZE => self.cfg.max_file_size_mb.to_string(),
             item::SKIP_EXT => self.cfg.skip_extensions.join(", "),
             item::MEMORY => self.cfg.memory_cache_mb.to_string(),
@@ -1427,11 +1578,26 @@ impl App {
             item::MIN_QUERY => self.cfg.min_query_len.to_string(),
             item::RESIZE_STEP => self.cfg.resize_step.to_string(),
             item::HISTORY_SIZE => self.cfg.history_size.to_string(),
-            item::CLEAR_HISTORY => if self.history.is_empty() { "(empty)" } else { "press Enter" }.into(),
+            item::CLEAR_HISTORY => if self.history.is_empty() {
+                "(empty)"
+            } else {
+                "press Enter"
+            }
+            .into(),
             item::THEME => self.cfg.theme.clone(),
             item::EDITOR => self.cfg.editor_command.clone(),
-            item::RESET => if self.folder_saved { "press Enter" } else { "(using defaults)" }.into(),
-            item::CONFIG => if self.store.writable { "ok" } else { "INVALID - Enter overwrites it" }.into(),
+            item::RESET => if self.folder_saved {
+                "press Enter"
+            } else {
+                "(using defaults)"
+            }
+            .into(),
+            item::CONFIG => if self.store.writable {
+                "ok"
+            } else {
+                "INVALID - Enter overwrites it"
+            }
+            .into(),
             _ => String::new(),
         }
     }
@@ -1439,7 +1605,11 @@ impl App {
     fn change_setting(&mut self, i: usize, dir: i64) {
         match i {
             item::MODE => {
-                let mode = if self.folder.mode == Mode::Literal { Mode::Regex } else { Mode::Literal };
+                let mode = if self.folder.mode == Mode::Literal {
+                    Mode::Regex
+                } else {
+                    Mode::Literal
+                };
                 self.update_folder(|f| f.mode = mode);
             }
             item::HIDDEN => {
@@ -1493,12 +1663,21 @@ impl App {
             }
             item::WRAP => self.toggle_wrap(),
             item::AFTER_OPEN => self.cfg.quit_after_open = !self.cfg.quit_after_open,
-            item::MAX_SIZE => self.cfg.max_file_size_mb = (self.cfg.max_file_size_mb as i64 + dir).max(1) as u64,
-            item::MAX_FILES => self.cfg.max_files = (self.cfg.max_files as i64 + dir * 1000).max(100) as usize,
-            item::MIN_QUERY => self.cfg.min_query_len = (self.cfg.min_query_len as i64 + dir).max(1) as usize,
-            item::RESIZE_STEP => self.cfg.resize_step = (self.cfg.resize_step as i64 + dir).clamp(1, 200) as u16,
+            item::MAX_SIZE => {
+                self.cfg.max_file_size_mb = (self.cfg.max_file_size_mb as i64 + dir).max(1) as u64
+            }
+            item::MAX_FILES => {
+                self.cfg.max_files = (self.cfg.max_files as i64 + dir * 1000).max(100) as usize
+            }
+            item::MIN_QUERY => {
+                self.cfg.min_query_len = (self.cfg.min_query_len as i64 + dir).max(1) as usize
+            }
+            item::RESIZE_STEP => {
+                self.cfg.resize_step = (self.cfg.resize_step as i64 + dir).clamp(1, 200) as u16
+            }
             item::HISTORY_SIZE => {
-                self.cfg.history_size = (self.cfg.history_size as i64 + dir * 10).clamp(0, 10_000) as usize
+                self.cfg.history_size =
+                    (self.cfg.history_size as i64 + dir * 10).clamp(0, 10_000) as usize
             }
             item::THEME => {
                 let names = crate::preview::theme_names();
@@ -1511,7 +1690,10 @@ impl App {
             _ => return,
         }
         self.cfg_dirty = true;
-        if matches!(i, item::CASE | item::MAX_SIZE | item::MAX_FILES | item::MIN_QUERY) {
+        if matches!(
+            i,
+            item::CASE | item::MAX_SIZE | item::MAX_FILES | item::MIN_QUERY
+        ) {
             self.start_search();
         }
     }
@@ -1530,7 +1712,12 @@ impl App {
             (item::SKIP_EXT, _) => {
                 let exts: Vec<String> = text
                     .split([',', ' ', ';'])
-                    .map(|e| e.trim().trim_start_matches("*.").trim_start_matches('.').to_lowercase())
+                    .map(|e| {
+                        e.trim()
+                            .trim_start_matches("*.")
+                            .trim_start_matches('.')
+                            .to_lowercase()
+                    })
                     .filter(|e| !e.is_empty())
                     .collect();
                 if let Err(e) = search::build_skip(&self.search_root, &exts) {
@@ -1551,7 +1738,9 @@ impl App {
     }
 
     fn key_settings(&mut self, key: KeyEvent) {
-        let Popup::Settings(s) = &mut self.popup else { return };
+        let Popup::Settings(s) = &mut self.popup else {
+            return;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let cursor = s.cursor;
@@ -1634,7 +1823,9 @@ fn word_part_start(s: &str) -> usize {
         skip(&mut i, &|c| c.is_uppercase());
     } else if c.is_alphabetic() {
         // Scripts without case: the whole run.
-        skip(&mut i, &|c| c.is_alphabetic() && !c.is_lowercase() && !c.is_uppercase());
+        skip(&mut i, &|c| {
+            c.is_alphabetic() && !c.is_lowercase() && !c.is_uppercase()
+        });
     } else {
         skip(&mut i, &|c| !c.is_alphanumeric() && !c.is_whitespace());
     }
@@ -1674,7 +1865,9 @@ fn word_part_end(s: &str) -> usize {
     } else if c.is_lowercase() {
         skip(&mut i, &|c| c.is_lowercase());
     } else if c.is_alphabetic() {
-        skip(&mut i, &|c| c.is_alphabetic() && !c.is_lowercase() && !c.is_uppercase());
+        skip(&mut i, &|c| {
+            c.is_alphabetic() && !c.is_lowercase() && !c.is_uppercase()
+        });
     } else {
         skip(&mut i, &|c| !c.is_alphanumeric() && !c.is_whitespace());
     }
@@ -1697,7 +1890,10 @@ mod tests {
             out
         };
         assert_eq!(steps("getUserName"), ["getUser", "get", ""]);
-        assert_eq!(steps("max_file_size"), ["max_file_", "max_file", "max_", "max", ""]);
+        assert_eq!(
+            steps("max_file_size"),
+            ["max_file_", "max_file", "max_", "max", ""]
+        );
         assert_eq!(steps("HTTPServer"), ["HTTP", ""]);
         assert_eq!(steps("parseHTTP2"), ["parseHTTP", "parse", ""]);
         assert_eq!(steps("foo(bar) "), ["foo(bar", "foo(", "foo", ""]);
@@ -1717,13 +1913,23 @@ mod tests {
         };
         assert_eq!(stops("getUserName"), ["get", "getUser", "getUserName"]);
         assert_eq!(stops("max_file"), ["max", "max_", "max_file"]);
-        assert_eq!(stops("HTTPServer x2"), ["HTTP", "HTTPServer", "HTTPServer x", "HTTPServer x2"]);
+        assert_eq!(
+            stops("HTTPServer x2"),
+            ["HTTP", "HTTPServer", "HTTPServer x", "HTTPServer x2"]
+        );
         assert_eq!(stops("ÄrgerÜber"), ["Ärger", "ÄrgerÜber"]);
     }
 
     #[test]
     fn ctrl_keys_move_and_delete_by_word_part() {
-        let mut app = App::new(Config::default(), no_store(), "/r".into(), "/r".into(), vec![], false);
+        let mut app = App::new(
+            Config::default(),
+            no_store(),
+            "/r".into(),
+            "/r".into(),
+            vec![],
+            false,
+        );
         app.query = "getUserName".into();
         app.cursor = app.query.len();
         let ctrl = |c| key(c, KeyModifiers::CONTROL);
@@ -1744,11 +1950,21 @@ mod tests {
     }
 
     fn app_in(dir: &Path, store: Store, cfg: Config, types: Vec<String>, regex: bool) -> App {
-        App::new(cfg, store, dir.to_path_buf(), dir.to_path_buf(), types, regex)
+        App::new(
+            cfg,
+            store,
+            dir.to_path_buf(),
+            dir.to_path_buf(),
+            types,
+            regex,
+        )
     }
 
     fn no_store() -> Store {
-        Store { path: None, writable: true }
+        Store {
+            path: None,
+            writable: true,
+        }
     }
 
     fn search(app: &mut App, q: &str) {
@@ -1766,7 +1982,10 @@ mod tests {
     }
 
     fn names(app: &App) -> Vec<String> {
-        app.files.iter().map(|f| f.rel.to_string_lossy().into_owned()).collect()
+        app.files
+            .iter()
+            .map(|f| f.rel.to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]
@@ -1782,7 +2001,13 @@ mod tests {
         let mut disk = app_in(&dir, no_store(), Config::default(), vec![], false);
         assert!(!typed(&mut disk), "from disk: waits for typing to pause");
 
-        let mut app = app_in(&dir, no_store(), Config::default(), vec!["cs".into()], false);
+        let mut app = app_in(
+            &dir,
+            no_store(),
+            Config::default(),
+            vec!["cs".into()],
+            false,
+        );
         app.ensure_cache();
         let start = Instant::now();
         while !app.cache_ready() {
@@ -1865,7 +2090,10 @@ mod tests {
         assert!(app.narrowed, "contains the previous text exactly");
         search(&mut app, "foo");
         search(&mut app, "Foob");
-        assert!(!app.narrowed, "case-sensitive: different case is not a subset");
+        assert!(
+            !app.narrowed,
+            "case-sensitive: different case is not a subset"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1875,10 +2103,19 @@ mod tests {
         for i in 0..5 {
             std::fs::write(dir.join(format!("{i}.txt")), "foobar\n").unwrap();
         }
-        let cfg = Config { max_files: 2, ..Default::default() };
+        let cfg = Config {
+            max_files: 2,
+            ..Default::default()
+        };
         let mut app = app_in(&dir, no_store(), cfg, vec![], false);
         search(&mut app, "foo");
-        assert!(matches!(app.status, Status::Done { limit_reached: true, .. }));
+        assert!(matches!(
+            app.status,
+            Status::Done {
+                limit_reached: true,
+                ..
+            }
+        ));
         search(&mut app, "foob");
         assert!(!app.narrowed);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1894,7 +2131,9 @@ mod tests {
         assert_eq!(names(&app), ["a.txt"], ".dat is on the default skip list");
 
         // With a custom type covering .dat selected, the skip list does not interfere.
-        app.cfg.custom_types.insert("data".into(), vec!["*.dat".into()]);
+        app.cfg
+            .custom_types
+            .insert("data".into(), vec!["*.dat".into()]);
         app.folder.types = vec!["data".into()];
         search(&mut app, "foo");
         assert_eq!(names(&app), ["b.dat"]);
@@ -1904,10 +2143,18 @@ mod tests {
     #[test]
     fn type_picker_offers_a_new_type_for_an_unknown_extension() {
         let dir = temp_dir("new-type");
-        std::fs::write(dir.join("a.slnx"), "foo
-").unwrap();
-        std::fs::write(dir.join("b.txt"), "foo
-").unwrap();
+        std::fs::write(
+            dir.join("a.slnx"),
+            "foo
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.txt"),
+            "foo
+",
+        )
+        .unwrap();
         let mut app = app_in(&dir, no_store(), Config::default(), vec![], false);
         let types = |app: &mut App, text: &str| {
             app.on_key(key(KeyCode::Char('t'), KeyModifiers::CONTROL));
@@ -1935,7 +2182,10 @@ mod tests {
         // No type matches, so the proposal is the only row; Enter adds it and applies.
         app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(app.popup, Popup::None));
-        assert_eq!(app.cfg.custom_types.get("slnx"), Some(&vec!["*.slnx".to_string()]));
+        assert_eq!(
+            app.cfg.custom_types.get("slnx"),
+            Some(&vec!["*.slnx".to_string()])
+        );
         assert_eq!(app.folder.types, ["slnx"]);
         search(&mut app, "foo");
         assert_eq!(names(&app), ["a.slnx"]);
@@ -1950,7 +2200,9 @@ mod tests {
             app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
         }
         app.on_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
-        let Popup::Types(p) = &app.popup else { panic!("picker closed") };
+        let Popup::Types(p) = &app.popup else {
+            panic!("picker closed")
+        };
         assert!(p.filter.is_empty());
         assert!(p.selected.contains("abc") && p.selected.contains("slnx"));
         assert!(app.cfg.custom_types.contains_key("abc"));
@@ -1972,7 +2224,14 @@ mod tests {
         let root = PathBuf::from("/git");
         let alpha = root.join("alpha");
         let beta = root.join("beta");
-        let mut app = App::new(Config::default(), no_store(), root.clone(), root.clone(), vec![], false);
+        let mut app = App::new(
+            Config::default(),
+            no_store(),
+            root.clone(),
+            root.clone(),
+            vec![],
+            false,
+        );
         let rel = |r: &str, p: &str| Path::new(r).join(p).to_string_lossy().into_owned();
         app.insert_file(file_in(&beta, &rel("beta", "b.cs")));
         app.insert_file(file_in(&alpha, &rel("alpha", "src/a.cs")));
@@ -1981,16 +2240,26 @@ mod tests {
         assert!(app.is_grouped());
         let rows: Vec<RowRef> = (0..app.row_count()).map(|r| app.row_ref(r)).collect();
         use RowRef::{Header, Item};
-        assert_eq!(rows, vec![Header(0), Item(0, 0), Item(1, 0), Header(2), Item(2, 0)]);
+        assert_eq!(
+            rows,
+            vec![Header(0), Item(0, 0), Item(1, 0), Header(2), Item(2, 0)]
+        );
         assert_eq!(app.repo_label(&alpha), "alpha");
-        assert_eq!(app.display_path(&app.files[0]), Path::new("src/a.cs").to_string_lossy());
+        assert_eq!(
+            app.display_path(&app.files[0]),
+            Path::new("src/a.cs").to_string_lossy()
+        );
 
         // Navigation never lands on a header.
         app.on_key(key(KeyCode::Home, KeyModifiers::CONTROL));
         assert_eq!(app.sel_row(), 1);
         app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
         app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!((app.sel_file, app.sel_row()), (2, 4), "skips the beta header going down");
+        assert_eq!(
+            (app.sel_file, app.sel_row()),
+            (2, 4),
+            "skips the beta header going down"
+        );
         app.on_key(key(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!((app.sel_file, app.sel_row()), (1, 2), "skips it going up");
         app.on_key(key(KeyCode::Up, KeyModifiers::NONE));
@@ -2011,7 +2280,14 @@ mod tests {
 
     #[test]
     fn single_repository_has_no_headers() {
-        let mut app = App::new(Config::default(), no_store(), "/r".into(), "/r".into(), vec![], false);
+        let mut app = App::new(
+            Config::default(),
+            no_store(),
+            "/r".into(),
+            "/r".into(),
+            vec![],
+            false,
+        );
         app.insert_file(file("a.rs"));
         app.insert_file(file("b.rs"));
         assert!(!app.is_grouped());
@@ -2037,7 +2313,10 @@ mod tests {
     fn stale_search_cannot_replace_a_validation_error() {
         let dir = temp_dir("stale");
         std::fs::write(dir.join("a.txt"), "foo\n").unwrap();
-        let cfg = Config { mode: Mode::Regex, ..Default::default() };
+        let cfg = Config {
+            mode: Mode::Regex,
+            ..Default::default()
+        };
         let mut app = app_in(&dir, no_store(), cfg, vec![], false);
         search(&mut app, "foo");
         assert_eq!(app.files.len(), 1);
@@ -2058,17 +2337,30 @@ mod tests {
 
         // Late messages from the old search arrive afterwards.
         app.tx
-            .send(Msg::File { generation: old_generation, file: file("late.txt") })
+            .send(Msg::File {
+                generation: old_generation,
+                file: file("late.txt"),
+            })
             .unwrap();
         app.tx
-            .send(Msg::Done { generation: old_generation, elapsed: Duration::ZERO, limit_reached: false })
+            .send(Msg::Done {
+                generation: old_generation,
+                elapsed: Duration::ZERO,
+                limit_reached: false,
+            })
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
         app.tick();
-        assert!(matches!(app.status, Status::Error(_)), "error stays visible");
+        assert!(
+            matches!(app.status, Status::Error(_)),
+            "error stays visible"
+        );
         assert_eq!(app.files.len(), shown, "rows are unchanged");
         assert!(app.files.iter().all(|f| f.rel != Path::new("late.txt")));
-        assert!(app.matcher.is_some(), "matcher of the shown results is kept");
+        assert!(
+            app.matcher.is_some(),
+            "matcher of the shown results is kept"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2104,8 +2396,20 @@ mod tests {
     #[test]
     fn alt_arrows_move_the_split_by_the_configured_columns() {
         let dir = temp_dir("resize");
-        let cfg = Config { resize_step: 3, ..Config::default() };
-        let mut app = app_in(&dir, Store { path: None, writable: true }, cfg, vec![], false);
+        let cfg = Config {
+            resize_step: 3,
+            ..Config::default()
+        };
+        let mut app = app_in(
+            &dir,
+            Store {
+                path: None,
+                writable: true,
+            },
+            cfg,
+            vec![],
+            false,
+        );
         for total in [137u16, 200] {
             app.areas.main = Rect::new(0, 0, total, 30);
             let before = app.left_width(total);
@@ -2137,7 +2441,12 @@ mod tests {
         app.folder.mode = Mode::Literal;
         search(&mut app, "alpha");
         app.record_history();
-        let q = |a: &App| a.history.iter().map(|e| e.query.clone()).collect::<Vec<_>>();
+        let q = |a: &App| {
+            a.history
+                .iter()
+                .map(|e| e.query.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(q(&app), ["alpha", r"foo\(\d\)"]);
 
         // Browsing: draft is kept, regex mode comes back with the entry, Alt+Down returns to the draft.
@@ -2147,13 +2456,23 @@ mod tests {
         app.on_key(alt(KeyCode::Up));
         assert_eq!(app.query, "alpha");
         app.on_key(alt(KeyCode::Up));
-        assert_eq!((app.query.as_str(), app.folder.mode), (r"foo\(\d\)", Mode::Regex));
+        assert_eq!(
+            (app.query.as_str(), app.folder.mode),
+            (r"foo\(\d\)", Mode::Regex)
+        );
         app.on_key(alt(KeyCode::Up));
         assert_eq!(app.query, r"foo\(\d\)", "stops at the oldest entry");
-        assert_eq!(app.saved_folder.mode, Mode::Literal, "recalled mode is not saved for the folder");
+        assert_eq!(
+            app.saved_folder.mode,
+            Mode::Literal,
+            "recalled mode is not saved for the folder"
+        );
         app.on_key(alt(KeyCode::Down));
         app.on_key(alt(KeyCode::Down));
-        assert_eq!((app.query.as_str(), app.folder.mode), ("bet", Mode::Literal));
+        assert_eq!(
+            (app.query.as_str(), app.folder.mode),
+            ("bet", Mode::Literal)
+        );
 
         // Typing ends browsing.
         app.on_key(alt(KeyCode::Up));
@@ -2176,7 +2495,14 @@ mod tests {
 
     #[test]
     fn home_end_move_the_text_cursor() {
-        let mut app = App::new(Config::default(), no_store(), "/r".into(), "/r".into(), vec![], false);
+        let mut app = App::new(
+            Config::default(),
+            no_store(),
+            "/r".into(),
+            "/r".into(),
+            vec![],
+            false,
+        );
         for c in "foo".chars() {
             app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
         }
@@ -2194,7 +2520,16 @@ mod tests {
     fn unchanged_settings_are_not_written() {
         let dir = temp_dir("cleancfg");
         let path = dir.join("config.toml");
-        let mut app = app_in(&dir, Store { path: Some(path.clone()), writable: true }, Config::default(), vec![], false);
+        let mut app = app_in(
+            &dir,
+            Store {
+                path: Some(path.clone()),
+                writable: true,
+            },
+            Config::default(),
+            vec![],
+            false,
+        );
         app.on_key(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
         app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!path.exists());
@@ -2205,7 +2540,10 @@ mod tests {
     fn cli_overrides_are_not_persisted() {
         let dir = temp_dir("cli");
         let path = dir.join("config.toml");
-        let store = || Store { path: Some(path.clone()), writable: true };
+        let store = || Store {
+            path: Some(path.clone()),
+            writable: true,
+        };
         let mut app = app_in(&dir, store(), Config::default(), vec!["cs".into()], true);
         assert_eq!(app.folder.mode, Mode::Regex);
         app.on_key(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
@@ -2213,7 +2551,10 @@ mod tests {
             s.cursor = item::HIDDEN;
         }
         app.on_key(key(KeyCode::Right, KeyModifiers::NONE));
-        assert!(app.folder.hidden && app.folder.mode == Mode::Regex, "override still active this run");
+        assert!(
+            app.folder.hidden && app.folder.mode == Mode::Regex,
+            "override still active this run"
+        );
         app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
         // Restart without flags.
@@ -2263,19 +2604,30 @@ mod tests {
         let dir = temp_dir("wrap");
         let long = format!("{}needle{}", "a".repeat(300), "b".repeat(300));
         std::fs::write(dir.join("long.txt"), format!("first\n{long}\nlast\n")).unwrap();
-        let cfg = Config { wrap: true, ..Default::default() };
+        let cfg = Config {
+            wrap: true,
+            ..Default::default()
+        };
         let mut app = app_in(&dir, no_store(), cfg, vec![], false);
         search(&mut app, "needle");
         // Text column of 20 cells, 6 rows high: the line needs 31 rows.
         app.sync_preview(6, 20 + 3 + 3);
         assert_eq!(app.preview_text_w, 20);
         assert_eq!(app.preview_top, 1);
-        assert_eq!(app.preview_sub, 300 / 20 - 3, "match row is centred inside the long line");
+        assert_eq!(
+            app.preview_sub,
+            300 / 20 - 3,
+            "match row is centred inside the long line"
+        );
         let before = app.preview_sub;
         app.scroll_preview(5);
         assert_eq!((app.preview_top, app.preview_sub), (1, before + 5));
         app.scroll_preview(100);
-        assert_eq!((app.preview_top, app.preview_sub), (2, 0), "stops at the last line");
+        assert_eq!(
+            (app.preview_top, app.preview_sub),
+            (2, 0),
+            "stops at the last line"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

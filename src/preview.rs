@@ -47,7 +47,12 @@ pub fn init_blocking() {
 }
 
 pub fn theme_names() -> Vec<String> {
-    THEMES.get_or_init(ThemeSet::load_defaults).themes.keys().cloned().collect()
+    THEMES
+        .get_or_init(ThemeSet::load_defaults)
+        .themes
+        .keys()
+        .cloned()
+        .collect()
 }
 
 fn theme(name: &str) -> &'static Theme {
@@ -66,7 +71,13 @@ pub fn decode(bytes: &[u8]) -> String {
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+            .map(|c| {
+                if le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
             .collect();
         String::from_utf16_lossy(&units)
     };
@@ -97,12 +108,17 @@ pub struct Preview {
 
 impl Preview {
     pub fn load(path: &Path, theme_name: &str) -> Self {
-        let text = std::fs::read(path).map(|b| decode(&b)).unwrap_or_else(|e| format!("<cannot read file: {e}>"));
+        let text = std::fs::read(path)
+            .map(|b| decode(&b))
+            .unwrap_or_else(|e| format!("<cannot read file: {e}>"));
         Self::from_text(path, &text, theme_name)
     }
 
     pub fn from_text(path: &Path, text: &str, theme_name: &str) -> Self {
-        let lines = text.lines().map(|l| l.trim_end_matches('\r').to_string()).collect();
+        let lines = text
+            .lines()
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect();
         Self {
             path: path.to_path_buf(),
             lines,
@@ -128,13 +144,19 @@ impl Preview {
         if self.hl_tried {
             return;
         }
-        let (Some(ss), Some(_)) = (SYNTAXES.get(), THEMES.get()) else { return };
+        let (Some(ss), Some(_)) = (SYNTAXES.get(), THEMES.get()) else {
+            return;
+        };
         self.hl_tried = true;
         let syntax = ss
             .find_syntax_for_file(&self.path)
             .ok()
             .flatten()
-            .or_else(|| self.lines.first().and_then(|l| ss.find_syntax_by_first_line(l)));
+            .or_else(|| {
+                self.lines
+                    .first()
+                    .and_then(|l| ss.find_syntax_by_first_line(l))
+            });
         if let Some(syntax) = syntax
             && syntax.name != "Plain Text"
         {
@@ -151,7 +173,9 @@ impl Preview {
         if !self.hl_tried {
             return true; // syntaxes are still loading
         }
-        self.hl.is_some() && self.want.start < self.plain_from && self.styled.len() < self.hl_target()
+        self.hl.is_some()
+            && self.want.start < self.plain_from
+            && self.styled.len() < self.hl_target()
     }
 
     /// Advances syntax highlighting towards the visible window for at most `budget`.
@@ -162,7 +186,9 @@ impl Preview {
             return false; // the visible window is past the highlight cap: stay plain
         }
         let target = self.hl_target();
-        let (Some(hl), Some(ss)) = (self.hl.as_mut(), SYNTAXES.get()) else { return false };
+        let (Some(hl), Some(ss)) = (self.hl.as_mut(), SYNTAXES.get()) else {
+            return false;
+        };
         let start = Instant::now();
         let before = self.styled.len();
         while self.styled.len() < target {
@@ -195,7 +221,13 @@ impl Preview {
 
     /// Renders lines `top..top+count` (text only, no gutter). Lines not yet highlighted are
     /// shown plain; highlighting continues in later `advance` calls.
-    pub fn render(&mut self, top: usize, count: usize, matcher: Option<&RegexMatcher>, current: Current) -> Vec<Line<'static>> {
+    pub fn render(
+        &mut self,
+        top: usize,
+        count: usize,
+        matcher: Option<&RegexMatcher>,
+        current: Current,
+    ) -> Vec<Line<'static>> {
         let end = (top + count).min(self.lines.len());
         self.want = top..end;
         self.advance(RENDER_BUDGET);
@@ -211,7 +243,15 @@ impl Preview {
                     let _ = m.find_iter(line.as_bytes(), |r| {
                         if r.start() < r.end() {
                             let strong = current == Some((i, r.start(), r.end()));
-                            ranges.push((r.start(), r.end(), if strong { current_style() } else { match_style() }));
+                            ranges.push((
+                                r.start(),
+                                r.end(),
+                                if strong {
+                                    current_style()
+                                } else {
+                                    match_style()
+                                },
+                            ));
                         }
                         true
                     });
@@ -228,12 +268,16 @@ impl Preview {
 
     /// Number of visual rows line `i` takes when wrapped at `w` cells.
     pub fn rows(&self, i: usize, w: usize) -> usize {
-        self.lines.get(i).map_or(1, |l| wrap_starts(&sanitize(l), w).len())
+        self.lines
+            .get(i)
+            .map_or(1, |l| wrap_starts(&sanitize(l), w).len())
     }
 
     /// Visual row (within line `i` wrapped at `w`) that contains byte offset `byte`.
     pub fn row_of(&self, i: usize, byte: usize, w: usize) -> usize {
-        let Some(line) = self.lines.get(i) else { return 0 };
+        let Some(line) = self.lines.get(i) else {
+            return 0;
+        };
         let pos = sanitize(&line[..floor_char(line, byte)]).chars().count();
         let starts = wrap_starts(&sanitize(line), w);
         starts.partition_point(|&s| s <= pos).saturating_sub(1)
@@ -241,12 +285,18 @@ impl Preview {
 
     /// Display column (in cells) of byte offset `byte` on line `i`.
     pub fn display_col(&self, i: usize, byte: usize) -> usize {
-        self.lines.get(i).map_or(0, |l| sanitize(&l[..floor_char(l, byte)]).width())
+        self.lines
+            .get(i)
+            .map_or(0, |l| sanitize(&l[..floor_char(l, byte)]).width())
     }
 }
 
 fn convert_style(st: syntect::highlighting::Style) -> Style {
-    let mut s = Style::default().fg(Color::Rgb(st.foreground.r, st.foreground.g, st.foreground.b));
+    let mut s = Style::default().fg(Color::Rgb(
+        st.foreground.r,
+        st.foreground.g,
+        st.foreground.b,
+    ));
     if st.font_style.contains(FontStyle::BOLD) {
         s = s.add_modifier(Modifier::BOLD);
     }
@@ -257,7 +307,11 @@ fn convert_style(st: syntect::highlighting::Style) -> Style {
 }
 
 /// Splits syntax segments at match boundaries and patches each match range with its style.
-pub fn compose(line: &str, base: &[(Style, Range<usize>)], matches: &[(usize, usize, Style)]) -> Vec<Span<'static>> {
+pub fn compose(
+    line: &str,
+    base: &[(Style, Range<usize>)],
+    matches: &[(usize, usize, Style)],
+) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut push = |style: Style, a: usize, b: usize| {
         let (a, b) = (floor_char(line, a), floor_char(line, b));
@@ -350,7 +404,10 @@ mod tests {
     #[test]
     fn compose_splits_segments_at_matches() {
         let line = "let foo = 1;";
-        let base = vec![(Style::default(), 0..4), (Style::default().fg(Color::Red), 4..12)];
+        let base = vec![
+            (Style::default(), 0..4),
+            (Style::default().fg(Color::Red), 4..12),
+        ];
         let spans = compose(line, &base, &[(4, 7, match_style())]);
         let texts: Vec<_> = spans.iter().map(|s| s.content.to_string()).collect();
         assert_eq!(texts, vec!["let ", "foo", " = 1;"]);
@@ -361,9 +418,19 @@ mod tests {
     #[test]
     fn only_the_current_occurrence_is_strong() {
         let mut p = Preview::from_text(Path::new("x.txt"), "foo foo\n", "base16-ocean.dark");
-        let m = crate::search::build_matcher("foo", crate::config::Mode::Literal, crate::config::Case::Smart).unwrap();
+        let m = crate::search::build_matcher(
+            "foo",
+            crate::config::Mode::Literal,
+            crate::config::Case::Smart,
+        )
+        .unwrap();
         let line = &p.render(0, 1, Some(&m), Some((0, 4, 7)))[0];
-        let bgs: Vec<_> = line.spans.iter().filter(|s| s.content == "foo").map(|s| s.style.bg).collect();
+        let bgs: Vec<_> = line
+            .spans
+            .iter()
+            .filter(|s| s.content == "foo")
+            .map(|s| s.style.bg)
+            .collect();
         assert_eq!(bgs, vec![Some(MATCH_BG), Some(CURRENT_BG)]);
     }
 
@@ -374,8 +441,15 @@ mod tests {
         text.push_str("let needle = 1;\n");
         let mut p = Preview::from_text(Path::new("big.rs"), &text, "base16-ocean.dark");
         let lines = p.render(2_995, 10, None, None);
-        assert!(lines.iter().any(|l| l.spans.iter().any(|s| s.content.contains("needle"))));
-        assert!(p.highlighted_lines() < 3_000, "render must stay within its budget");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.spans.iter().any(|s| s.content.contains("needle")))
+        );
+        assert!(
+            p.highlighted_lines() < 3_000,
+            "render must stay within its budget"
+        );
         while p.pending() {
             p.advance(Duration::from_millis(50));
         }

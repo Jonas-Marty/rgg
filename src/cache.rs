@@ -37,8 +37,14 @@ pub struct Key {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum State {
-    Loading { files: usize, bytes: u64 },
-    Ready { files: usize, bytes: u64 },
+    Loading {
+        files: usize,
+        bytes: u64,
+    },
+    Ready {
+        files: usize,
+        bytes: u64,
+    },
     /// The files are larger than the limit; searches read from disk.
     TooBig,
 }
@@ -57,7 +63,11 @@ impl Data {
     fn insert(&mut self, path: &Path, bytes: Vec<u8>, fallback: &Arc<Path>) -> MemFile {
         let repo = repo_of(path.parent().unwrap_or(path), &mut self.repos, fallback);
         let path: Arc<Path> = Arc::from(path);
-        let file = MemFile { path, bytes: Arc::from(bytes), repo };
+        let file = MemFile {
+            path,
+            bytes: Arc::from(bytes),
+            repo,
+        };
         self.put(file.clone());
         file
     }
@@ -155,7 +165,14 @@ impl Inner {
     /// The same walker a search uses, so the cache holds exactly the files a search would read.
     fn walker(&self, root: &Path, depth: Option<usize>) -> WalkBuilder {
         let k = &self.key;
-        let mut wb = search::walk_builder(root, k.hidden, k.no_ignore, k.max_filesize, self.types.clone(), None);
+        let mut wb = search::walk_builder(
+            root,
+            k.hidden,
+            k.no_ignore,
+            k.max_filesize,
+            self.types.clone(),
+            None,
+        );
         wb.max_depth(depth);
         wb
     }
@@ -171,15 +188,20 @@ impl Inner {
                 if self.stopped() || over.load(Ordering::Relaxed) {
                     return WalkState::Quit;
                 }
-                let Ok(entry) = entry else { return WalkState::Continue };
+                let Ok(entry) = entry else {
+                    return WalkState::Continue;
+                };
                 match entry.file_type() {
                     Some(t) if t.is_dir() => {
                         lock(&out).dirs.insert(entry.into_path());
                     }
                     Some(t) if t.is_file() => {
-                        let Ok(bytes) = std::fs::read(entry.path()) else { return WalkState::Continue };
+                        let Ok(bytes) = std::fs::read(entry.path()) else {
+                            return WalkState::Continue;
+                        };
                         self.loaded_files.fetch_add(1, Ordering::Relaxed);
-                        self.loaded_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        self.loaded_bytes
+                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                         let mut d = lock(&out);
                         let file = d.insert(entry.path(), bytes, &self.fallback);
                         if used + d.bytes > self.key.limit {
@@ -289,7 +311,8 @@ impl Inner {
             // obj/ must not count. A new folder's own files are read when the folder is.
             let data = self.read();
             paths.retain(|p| {
-                !p.components().any(|c| c.as_os_str() == ".git") && p.parent().is_some_and(|d| data.dirs.contains(d))
+                !p.components().any(|c| c.as_os_str() == ".git")
+                    && p.parent().is_some_and(|d| data.dirs.contains(d))
             });
         }
         // Changed ignore rules can include or exclude anything below them.
@@ -302,7 +325,12 @@ impl Inner {
             return;
         }
         // Parents before children, so a new folder is known before its files are looked at.
-        paths.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
+        paths.sort_by(|a, b| {
+            a.components()
+                .count()
+                .cmp(&b.components().count())
+                .then_with(|| a.cmp(b))
+        });
         paths.dedup();
         let mut listings: HashMap<PathBuf, Listing> = HashMap::new();
         for p in paths {
@@ -310,7 +338,9 @@ impl Inner {
             if !self.read().dirs.contains(parent) {
                 continue;
             }
-            let listing = listings.entry(parent.to_path_buf()).or_insert_with(|| self.list(parent));
+            let listing = listings
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| self.list(parent));
             if listing.files.contains(&p) {
                 match std::fs::read(&p) {
                     Ok(bytes) => {
@@ -350,7 +380,13 @@ impl Feed for Inner {
                 Some(true) => return FeedItem::Aborted,
                 // A stopped search is cancelled: it reports nothing either way.
                 None if stopped() || self.stopped() => return FeedItem::End,
-                None => log = self.log_cv.wait_timeout(log, SETTLE).unwrap_or_else(|e| e.into_inner()).0,
+                None => {
+                    log = self
+                        .log_cv
+                        .wait_timeout(log, SETTLE)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
             }
         }
     }
@@ -372,7 +408,9 @@ impl Cache {
         })
         .map_err(|e| e.to_string())?;
         // Watch before loading, so nothing that changes during the load is missed.
-        watcher.watch(&key.root, RecursiveMode::Recursive).map_err(|e| e.to_string())?;
+        watcher
+            .watch(&key.root, RecursiveMode::Recursive)
+            .map_err(|e| e.to_string())?;
         let inner = Arc::new(Inner {
             fallback: Arc::from(key.root.as_path()),
             key,
@@ -389,7 +427,10 @@ impl Cache {
         });
         let worker = inner.clone();
         std::thread::spawn(move || worker.run(rx));
-        Ok(Cache { inner, _watcher: watcher })
+        Ok(Cache {
+            inner,
+            _watcher: watcher,
+        })
     }
 
     pub fn key(&self) -> &Key {
@@ -402,7 +443,10 @@ impl Cache {
             State::TooBig
         } else if i.ready.load(Ordering::Relaxed) {
             let d = i.read();
-            State::Ready { files: d.files.len(), bytes: d.bytes }
+            State::Ready {
+                files: d.files.len(),
+                bytes: d.bytes,
+            }
         } else {
             State::Loading {
                 files: i.loaded_files.load(Ordering::Relaxed),
@@ -465,7 +509,10 @@ mod tests {
     fn eventually(what: &str, f: impl Fn() -> bool) {
         let start = Instant::now();
         while !f() {
-            assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for: {what}");
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "timed out waiting for: {what}"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -476,7 +523,13 @@ mod tests {
             .snapshot()
             .map(|s| {
                 s.iter()
-                    .map(|f| f.path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
+                    .map(|f| {
+                        f.path
+                            .strip_prefix(root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -486,7 +539,10 @@ mod tests {
 
     fn content(c: &Cache, name: &str) -> Option<String> {
         let path = c.key().root.join(name);
-        c.snapshot()?.iter().find(|f| *f.path == *path).map(|f| String::from_utf8_lossy(&f.bytes).into_owned())
+        c.snapshot()?
+            .iter()
+            .find(|f| *f.path == *path)
+            .map(|f| String::from_utf8_lossy(&f.bytes).into_owned())
     }
 
     #[test]
@@ -504,26 +560,40 @@ mod tests {
         eventually("loaded", || matches!(c.state(), State::Ready { .. }));
         assert_eq!(names(&c), ["src/a.cs"], "type filter and .gitignore apply");
         let never = || false;
-        assert!(matches!(c.inner.next(0, &never), FeedItem::File(f) if f.path.ends_with("a.cs")), "load order log");
+        assert!(
+            matches!(c.inner.next(0, &never), FeedItem::File(f) if f.path.ends_with("a.cs")),
+            "load order log"
+        );
         assert!(matches!(c.inner.next(1, &never), FeedItem::End));
         assert!(c.feed().is_none(), "loaded: searches use the snapshot");
         assert_eq!(c.snapshot().unwrap()[0].repo.as_ref(), dir.as_path());
 
         std::fs::write(dir.join("src/a.cs"), "class A2 {}").unwrap();
-        eventually("edit seen", || content(&c, "src/a.cs").as_deref() == Some("class A2 {}"));
+        eventually("edit seen", || {
+            content(&c, "src/a.cs").as_deref() == Some("class A2 {}")
+        });
 
         std::fs::write(dir.join("src/new.cs"), "class N {}").unwrap();
         std::fs::write(dir.join("obj/gen2.cs"), "class Gen2 {}").unwrap();
-        eventually("new file seen", || names(&c).contains(&"src/new.cs".to_string()));
+        eventually("new file seen", || {
+            names(&c).contains(&"src/new.cs".to_string())
+        });
 
         std::fs::create_dir_all(dir.join("lib/deep")).unwrap();
         std::fs::write(dir.join("lib/deep/d.cs"), "class D {}").unwrap();
-        eventually("new folder seen", || names(&c).contains(&"lib/deep/d.cs".to_string()));
+        eventually("new folder seen", || {
+            names(&c).contains(&"lib/deep/d.cs".to_string())
+        });
 
         std::fs::remove_file(dir.join("src/new.cs")).unwrap();
         std::fs::rename(dir.join("lib"), dir.join("lib2")).unwrap();
-        eventually("delete and rename seen", || names(&c) == ["lib2/deep/d.cs", "src/a.cs"]);
-        assert!(!names(&c).iter().any(|n| n.starts_with("obj")), "ignored folder stays out");
+        eventually("delete and rename seen", || {
+            names(&c) == ["lib2/deep/d.cs", "src/a.cs"]
+        });
+        assert!(
+            !names(&c).iter().any(|n| n.starts_with("obj")),
+            "ignored folder stays out"
+        );
         drop(c);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -535,7 +605,9 @@ mod tests {
         let c = Cache::start(key(&dir, 1000)).unwrap();
         eventually("gave up", || c.state() == State::TooBig);
         assert!(c.snapshot().is_none());
-        eventually("log closed", || matches!(c.inner.next(5, &|| false), FeedItem::Aborted));
+        eventually("log closed", || {
+            matches!(c.inner.next(5, &|| false), FeedItem::Aborted)
+        });
         drop(c);
         std::fs::remove_dir_all(&dir).unwrap();
     }

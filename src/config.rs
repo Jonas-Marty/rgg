@@ -43,11 +43,11 @@ pub enum Scope {
 /// Binary formats skipped by default: images, archives, executables, ML models, media,
 /// office documents and fonts.
 pub const DEFAULT_SKIP_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "ico", "webp", "psd", "dat", "bin", "raw", "rawseq",
-    "dcm", "exe", "dll", "pdb", "lib", "obj", "o", "a", "so", "dylib", "sys", "msi", "cab", "zip", "7z",
-    "rar", "gz", "tgz", "bz2", "xz", "nupkg", "snupkg", "jar", "pb", "h5", "onnx", "pt", "ckpt",
-    "tflite", "mp3", "mp4", "wav", "avi", "mov", "mkv", "pdf", "doc", "docx", "xls", "xlsx", "ppt",
-    "pptx", "ttf", "otf", "woff", "woff2", "db", "sqlite", "mdf", "ldf",
+    "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "ico", "webp", "psd", "dat", "bin", "raw",
+    "rawseq", "dcm", "exe", "dll", "pdb", "lib", "obj", "o", "a", "so", "dylib", "sys", "msi",
+    "cab", "zip", "7z", "rar", "gz", "tgz", "bz2", "xz", "nupkg", "snupkg", "jar", "pb", "h5",
+    "onnx", "pt", "ckpt", "tflite", "mp3", "mp4", "wav", "avi", "mov", "mkv", "pdf", "doc", "docx",
+    "xls", "xlsx", "ppt", "pptx", "ttf", "otf", "woff", "woff2", "db", "sqlite", "mdf", "ldf",
 ];
 
 /// Settings remembered per folder (keyed by git root).
@@ -108,7 +108,10 @@ impl Default for Config {
             wrap: false,
             quit_after_open: false,
             max_file_size_mb: 10,
-            skip_extensions: DEFAULT_SKIP_EXTENSIONS.iter().map(|s| s.to_string()).collect(),
+            skip_extensions: DEFAULT_SKIP_EXTENSIONS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             memory_cache_mb: 512,
             max_files: 10_000,
             min_query_len: 2,
@@ -142,23 +145,49 @@ impl Config {
     /// file yields defaults, a non-writable store and a warning.
     pub fn load_from(path: Option<PathBuf>) -> (Self, Store, Option<String>) {
         let Some(path) = path else {
-            return (Self::default(), Store { path: None, writable: true }, None);
+            return (
+                Self::default(),
+                Store {
+                    path: None,
+                    writable: true,
+                },
+                None,
+            );
         };
         let broken = |why: String| {
             let msg = format!(
                 "config {} is invalid ({why}); changes won't be saved (Ctrl+O → Config file to overwrite)",
                 path.display()
             );
-            (Self::default(), Store { path: Some(path.clone()), writable: false }, Some(msg))
+            (
+                Self::default(),
+                Store {
+                    path: Some(path.clone()),
+                    writable: false,
+                },
+                Some(msg),
+            )
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => match toml::from_str(&text) {
-                Ok(cfg) => (cfg, Store { path: Some(path.clone()), writable: true }, None),
+                Ok(cfg) => (
+                    cfg,
+                    Store {
+                        path: Some(path.clone()),
+                        writable: true,
+                    },
+                    None,
+                ),
                 Err(e) => broken(first_line(&e.to_string()).to_string()),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (Self::default(), Store { path: Some(path.clone()), writable: true }, None)
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                Self::default(),
+                Store {
+                    path: Some(path.clone()),
+                    writable: true,
+                },
+                None,
+            ),
             Err(e) => broken(e.to_string()),
         }
     }
@@ -225,7 +254,11 @@ mod tests {
         let mut cfg = Config::default();
         cfg.folders.insert(
             r"D:\Foo".into(),
-            FolderSettings { types: vec!["cs".into()], mode: Mode::Regex, ..Default::default() },
+            FolderSettings {
+                types: vec!["cs".into()],
+                mode: Mode::Regex,
+                ..Default::default()
+            },
         );
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
