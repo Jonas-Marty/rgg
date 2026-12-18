@@ -1,0 +1,4 @@
+# Link the C runtime statically so rgg.exe runs on machines without the
+# Visual C++ Redistributable installed. Applies to local and CI builds alike.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

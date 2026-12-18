@@ -25,6 +25,21 @@ rgg [PATH] [-t TYPE]... [--regex]
 
 See [docs/design.md](docs/design.md) and [docs/mockup.md](docs/mockup.md).
 
+## Install
+
+Download `rgg-windows-x64.exe` (or `-arm64`) from the [latest release](https://github.com/Jonas-Marty/rgg/releases/latest), rename it to `rgg.exe` and put it in a folder on your PATH. It needs no Rust and no Visual C++ runtime. Verify a download with `SHA256SUMS.txt` or `gh attestation verify rgg-windows-x64.exe --repo Jonas-Marty/rgg`.
+
+## Release
+
+Bump `version` in `Cargo.toml`, commit, then tag and push:
+
+```
+git tag v0.3.0
+git push origin v0.3.0
+```
+
+[.github/workflows/release.yml](.github/workflows/release.yml) tests, builds x64 and arm64, and publishes the release with notes generated from the commits.
+
 ## Build
 
 ```
